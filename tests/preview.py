@@ -190,7 +190,7 @@ stub("requests", get=lambda *a, **k: None)
 stub("secrets", FOOTBALL_DATA_TOKEN="tok", FAVOURITE_TEAMS=[65], UTC_OFFSET=1,
      USE_24_HOUR=True, WIFI_SSID="", WIFI_PASSWORD="")
 
-src = open(SRC).read().split("# --- Startup ---")[0]
+src = open(SRC, encoding="utf-8").read().split("# --- Startup ---")[0]
 fs = types.ModuleType("fs")
 exec(compile(src, SRC, "exec"), fs.__dict__)
 
@@ -585,7 +585,7 @@ html = """<!doctype html><meta charset="utf-8"><title>Presto football layout</ti
 </style>
 <div class="row">%s</div>""" % cards
 
-open("layout.html", "w").write(html)
+open("layout.html", "w", encoding="utf-8").write(html)
 print("wrote layout.html with", len(scenes), "scenes")
 
 # The README's screenshots, one file per scene.
@@ -598,6 +598,6 @@ DOCS = {"Upcoming tonight": "upcoming", "Live match": "live",
         "Green club, full time": "club-green"}
 by_name = dict(scenes)
 for name, stem in DOCS.items():
-    with open(os.path.join(REPO, "docs", stem + ".svg"), "w") as f:
+    with open(os.path.join(REPO, "docs", stem + ".svg"), "w", encoding="utf-8") as f:
         f.write(to_svg(by_name[name]))
 print("wrote", len(DOCS), "SVGs to docs/")

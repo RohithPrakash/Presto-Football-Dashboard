@@ -59,7 +59,7 @@ It arrives by email in a minute or two.
 **2. Create your `secrets.py`:**
 
 ```bash
-cp secrets.example.py secrets.py
+cp secrets.example.py secrets.py      # Windows: copy secrets.example.py secrets.py
 ```
 
 Then fill it in:
@@ -82,12 +82,14 @@ USE_24_HOUR = True
 [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv sync        # creates .venv with mpremote, pillow and ruff
-./deploy.sh
+uv sync              # creates .venv with mpremote, pillow and ruff
+uv run deploy.py     # finds the board by itself on Linux, macOS and Windows
 ```
 
-`deploy.sh` uses the project's uv environment when uv is available, and falls
-back to a plain `python3 -m mpremote` otherwise (`pip install mpremote`).
+If it cannot find the board, or more than one is plugged in, name the port:
+`uv run deploy.py COM3` on Windows, `/dev/cu.usbmodem101` on macOS,
+`/dev/ttyACM0` on Linux, `/dev/cuaU0` on FreeBSD (`mpremote devs` lists them).
+Without uv: `pip install mpremote`, then `python deploy.py`.
 
 Or copy the files yourself with Thonny: everything in `device/`, plus your
 `secrets.py`, all to the root of the board.
@@ -279,7 +281,7 @@ name may not match. Use the numeric id instead.
 saving, because football-data.org reports UTC only. Adjust it when your clocks
 change.
 
-**The board is unresponsive.** Unplug and replug it, then run `./deploy.sh`,
+**The board is unresponsive.** Unplug and replug it, then run `uv run deploy.py`,
 which grabs the board during the eight second boot pause. If the dashboard
 crashed at startup, the traceback is in `/boot_error.txt` on the board.
 
@@ -333,7 +335,7 @@ device/               everything that goes on the board
   BarlowCondensed-ExtraBold.af  the numerals font (tools/af2.py, OFL)
 secrets.example.py    template for your settings (copy to secrets.py)
 
-deploy.sh             copy device/ and secrets.py to the board and restart it
+deploy.py             copy device/ and secrets.py to the board and restart it
 run_tests.py          run the whole desktop suite
 tests/                desktop tests, hardware stubbed out; preview renderer
 tools/af2.py          convert a TTF/OTF font to the board's .af format

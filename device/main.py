@@ -6,7 +6,7 @@
 # framebuffers on top of each other.
 #
 # The original launcher is saved as main_launcher_backup.py. To restore it:
-#   mpremote connect /dev/ttyACM0 fs cp :main_launcher_backup.py :main.py
+#   mpremote fs cp :main_launcher_backup.py :main.py
 
 import os
 import sys

@@ -68,7 +68,7 @@ _stub("requests", get=lambda *a, **k: None)
 _stub("secrets", FOOTBALL_DATA_TOKEN="tok", FAVOURITE_TEAMS=[65], UTC_OFFSET=1,
       USE_24_HOUR=True, WIFI_SSID="", WIFI_PASSWORD="")
 
-src = open(SRC).read()
+src = open(SRC, encoding="utf-8").read()
 src = src.split("# --- Startup ---")[0]
 
 mod = types.ModuleType("fs")

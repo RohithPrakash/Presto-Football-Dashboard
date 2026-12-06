@@ -398,7 +398,7 @@ class Clock:
 
 fs.wlan = FlakyWlan()
 fs.time = Clock()
-loop_src = open(harness.SRC).read().split("# --- Main loop")[1].split("\n", 1)[1]
+loop_src = open(harness.SRC, encoding="utf-8").read().split("# --- Main loop")[1].split("\n", 1)[1]
 try:
     exec(compile(loop_src, harness.SRC, "exec"), fs.__dict__)
 except Stop:
