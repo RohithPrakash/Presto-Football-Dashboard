@@ -6,7 +6,15 @@ taken from Pimoroni's Presto examples repository
 
 Roboto itself is by Christian Robertson and is licensed under the Apache
 License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+(full text in LICENSE-Roboto.txt).
 
 The .af format carries only the 95 printable ASCII glyphs (0x20-0x7E), which
 is why football_scores.py folds accented club names down to ASCII before
 drawing them.
+
+BarlowCondensed-ExtraBold.af
+----------------------------
+Converted with tools/af2.py from Barlow Condensed ExtraBold by Jeremy
+Tribby (https://github.com/jpt/barlow), digits and capitals only, with
+tabular digits. Barlow is licensed under the SIL Open Font License 1.1
+(full text in LICENSE-Barlow.txt).

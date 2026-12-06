@@ -8,7 +8,7 @@ import sys
 import types
 import zlib
 
-sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "device"))
 sys.modules["requests"] = types.ModuleType("requests")
 import football_badges as fb
 from PIL import Image

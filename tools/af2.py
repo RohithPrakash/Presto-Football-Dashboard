@@ -12,7 +12,7 @@ usage: uv run --no-project --with freetype-py python tools/af2.py font.ttf out.a
 --tabular centres every digit in the widest digit's advance, so a ticking
 countdown does not shift sideways (af2.py ignores OpenType tnum features).
 
-BarlowCondensed-ExtraBold.af from github.com/jpt/barlow (OFL 1.1, see LICENSE-Barlow.txt):
+BarlowCondensed-ExtraBold.af from github.com/jpt/barlow (OFL 1.1, see docs/LICENSE-Barlow.txt):
   tools/af2.py BarlowCondensed-ExtraBold.ttf BarlowCondensed-ExtraBold.af "0123456789 :-'+.ABCDEFGHIJKLMNOPQRSTUVWXYZ" --tabular
 """
 import struct

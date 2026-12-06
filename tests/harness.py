@@ -5,7 +5,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 import sys
 import types
 
-SRC = os.path.join(REPO, "football_scores.py")
+SRC = os.path.join(REPO, "device", "football_scores.py")
 
 
 def _stub(name, **attrs):

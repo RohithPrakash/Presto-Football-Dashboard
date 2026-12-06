@@ -14,6 +14,15 @@ afterwards.
 Left to right: upcoming fixtures, a match in progress, and a final score being
 held. Times are shown in your own timezone.
 
+<p align="center">
+  <img src="docs/club-red.svg" width="32%" alt="A red ticket for Arsenal's next match, with the kick off time on a 12-hour clock">
+  <img src="docs/club-yellow.svg" width="32%" alt="A yellow ticket for a live Dortmund match, drawn with dark ink for contrast">
+  <img src="docs/club-green.svg" width="32%" alt="A green ticket holding Sporting CP's final score">
+</p>
+
+The ticket takes its colour from your club's crest, and the ink switches
+between light and dark to stay readable on any of them.
+
 ## What it does
 
 - **Next five matches** - day, date and kick off time in your timezone, with
@@ -80,10 +89,8 @@ uv sync        # creates .venv with mpremote, pillow and ruff
 `deploy.sh` uses the project's uv environment when uv is available, and falls
 back to a plain `python3 -m mpremote` otherwise (`pip install mpremote`).
 
-Or copy the files yourself with Thonny: `main.py`, `football_scores.py`,
-`football_badges.py`, `secrets.py`, `Roboto-Medium.af` and
-`BarlowCondensed-ExtraBold.af`,
-all to the root of the board.
+Or copy the files yourself with Thonny: everything in `device/`, plus your
+`secrets.py`, all to the root of the board.
 
 The dashboard starts on boot. The first run spends about half a minute
 fetching crests - until each one arrives the team's initials are drawn in its
@@ -111,7 +118,7 @@ If you would rather skip that, use the numeric id - you can find it in the
 competition listings, for example
 `https://api.football-data.org/v4/competitions/PL/teams`.
 
-Tuning knobs live at the top of `football_scores.py`: `SCHEDULE_REFRESH_S`,
+Tuning knobs live at the top of `device/football_scores.py`: `SCHEDULE_REFRESH_S`,
 `MIN_LIVE_INTERVAL_S`, `BADGE_SIZE`, `RESULT_HOLD_S`, `LED_IDLE_CYCLE_S`,
 `LED_FADE_S` and friends.
 
@@ -311,24 +318,27 @@ Linting uses the same rule set as Pimoroni's CI, configured in
 uv run ruff check .
 ```
 
-`tests/preview.py` renders each screen state to `layout.html`, which is how
-the images at the top of this README were produced - useful for iterating on
-the layout without touching hardware.
+`tests/preview.py` renders each screen state to `layout.html`, and writes the
+images in this README to `docs/` - useful for iterating on the layout without
+touching hardware.
 
 ## Layout
 
 ```
-football_scores.py    the dashboard: API client, pacing, layout, main loop
-football_badges.py    PNG decode / downscale / re-encode, in-memory crest cache
-main.py               boot wrapper: grace window, crash log
-secrets.example.py    template for your settings
-Roboto-Medium.af      the text font, from Pimoroni's Presto examples
-BarlowCondensed-ExtraBold.af  the numerals font (tools/af2.py, OFL)
+device/               everything that goes on the board
+  football_scores.py  the dashboard: API client, pacing, layout, main loop
+  football_badges.py  PNG decode / downscale / re-encode, in-memory crest cache
+  main.py             boot wrapper: grace window, crash log
+  Roboto-Medium.af    the text font, from Pimoroni's Presto examples
+  BarlowCondensed-ExtraBold.af  the numerals font (tools/af2.py, OFL)
+secrets.example.py    template for your settings (copy to secrets.py)
 
-deploy.sh             copy everything to the board and restart it
+deploy.sh             copy device/ and secrets.py to the board and restart it
 run_tests.py          run the whole desktop suite
+tests/                desktop tests, hardware stubbed out; preview renderer
+tools/af2.py          convert a TTF/OTF font to the board's .af format
+docs/                 README images and font licences
 pyproject.toml        uv project: dev tooling and lint configuration
-tests/                desktop tests, hardware stubbed out
 ```
 
 ## Licence
@@ -339,7 +349,7 @@ MIT - see [LICENSE](LICENSE).
 (MIT); Roboto itself is Apache 2.0. See [docs/FONT-LICENSE.txt](docs/FONT-LICENSE.txt).
 `BarlowCondensed-ExtraBold.af` is converted from [Barlow](https://github.com/jpt/barlow)
 by `tools/af2.py`; Barlow is under the SIL Open Font License 1.1, see
-[LICENSE-Barlow.txt](LICENSE-Barlow.txt).
+[docs/LICENSE-Barlow.txt](docs/LICENSE-Barlow.txt).
 
 Match data from [football-data.org](https://www.football-data.org/). Crests are
 served by football-data.org and remain the property of their respective clubs.

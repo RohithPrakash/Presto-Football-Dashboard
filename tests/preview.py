@@ -6,7 +6,7 @@ import datetime
 import sys
 import types
 
-SRC = os.path.join(REPO, "football_scores.py")
+SRC = os.path.join(REPO, "device", "football_scores.py")
 
 import struct
 
@@ -20,7 +20,7 @@ def load_af(name):
     Layout per tools/af2.py: header, 8-byte glyph entries, contour point
     counts, then s8 points. Alright Fonts draws a glyph unit at size/128 px.
     """
-    data = open(os.path.join(REPO, name), "rb").read()
+    data = open(os.path.join(REPO, "device", name), "rb").read()
     _flags, count, _contours, _points = struct.unpack(">HHHH", data[4:12])
     entries, off = [], 12
     for _ in range(count):
@@ -28,12 +28,12 @@ def load_af(name):
         entries.append((cp, adv, n))
         off += 8
     counts = []
-    for cp, adv, n in entries:
+    for _cp, _adv, n in entries:
         counts.append([struct.unpack(">H", data[off + 2 * i:off + 2 * i + 2])[0]
                        for i in range(n)])
         off += 2 * n
     glyphs = {}
-    for (cp, adv, n), cs in zip(entries, counts):
+    for (cp, adv, _n), cs in zip(entries, counts):
         contours = []
         for c in cs:
             pts = struct.unpack(">%db" % (2 * c), data[off:off + 2 * c])
@@ -129,7 +129,7 @@ import importlib.util as _ilu
 
 sys.modules["requests"] = types.ModuleType("requests")
 _real_spec = _ilu.spec_from_file_location(
-    "_real_badges", os.path.join(REPO, "football_badges.py"))
+    "_real_badges", os.path.join(REPO, "device", "football_badges.py"))
 real_badges = _ilu.module_from_spec(_real_spec)
 _real_spec.loader.exec_module(real_badges)
 
@@ -180,7 +180,7 @@ class BadgeCache:
     def process_one(self): return False
 
 
-sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "device"))
 stub("pngdec", PNG=PNG)
 stub("football_badges", BadgeCache=BadgeCache)
 stub("presto", Presto=Presto)
@@ -206,7 +206,7 @@ fs.state["limit"], fs.state["used"] = 100, 13
 TEAMS = {"Man City": 65, "Arsenal": 57, "Chelsea": 61, "Liverpool": 64,
          "Man United": 66, "Newcastle": 67, "Tottenham": 73,
          "Dortmund": 4, "Bayern": 5, "Real Madrid": 86, "Inter": 108,
-         "PSG": 524, "Gladbach": 18, "Juventus": 109}
+         "PSG": 524, "Gladbach": 18, "Juventus": 109, "Sporting CP": 498, "Porto": 503}
 FAV = TEAMS["Man City"]
 
 
@@ -319,7 +319,7 @@ def first_boot_hint():
     fs.detail_seen = False
 
 
-DORTMUND, ARSENAL = TEAMS["Dortmund"], TEAMS["Arsenal"]
+DORTMUND, ARSENAL, SPORTING = TEAMS["Dortmund"], TEAMS["Arsenal"], TEAMS["Sporting CP"]
 
 
 def two_clubs():
@@ -356,6 +356,22 @@ def red_twelve_hour():
         fx(42, 8, 12, "Arsenal", "Chelsea", "Premier League", fav=ARSENAL, minute=30),
         fx(43, 12, 17, "Liverpool", "Arsenal", "Premier League", fav=ARSENAL, minute=30),
         fx(44, 16, 20, "Arsenal", "Juventus", "UEFA Champions League", fav=ARSENAL)]
+
+
+def green_finished():
+    """A green crest: a held result in another club's colours."""
+    fs.FAVOURITE_TEAMS = [SPORTING]
+    fs.schedule[SPORTING] = [
+        fx(50, 3, 20, "Sporting CP", "Juventus", "UEFA Champions League", fav=SPORTING),
+        fx(51, 6, 18, "Porto", "Sporting CP", "Primeira Liga", fav=SPORTING, minute=30),
+        fx(52, 10, 20, "PSG", "Sporting CP", "UEFA Champions League", fav=SPORTING),
+        fx(53, 13, 17, "Sporting CP", "Inter", "UEFA Champions League", fav=SPORTING)]
+    m = fx(1, 0, 12, "Sporting CP", "Porto", "Primeira Liga",
+           status="FINISHED", gh=2, ga=1, elapsed=90, fav=SPORTING)
+    m["gh_ht"], m["ga_ht"] = 1, 1
+    m["ts"] = NOW - 9000
+    m["finished_at"] = NOW - 1800
+    fs.state["results"] = {"1": m}
 
 
 def big_score():
@@ -478,6 +494,7 @@ scenes = [scene("Upcoming only", upcoming_only),
           scene("Two clubs followed", two_clubs),
           scene("Yellow club, live", yellow_live),
           scene("Red club, 12-hour clock", red_twelve_hour),
+          scene("Green club, full time", green_finished),
           scene("Two-digit score, long name", big_score),
           detail_scene("Detail: upcoming fixture", detail_upcoming),
           detail_scene("Detail: finished match", detail_played),
@@ -576,7 +593,9 @@ DOCS = {"Upcoming tonight": "upcoming", "Live match": "live",
         "Finished (held 24h)": "finished", "Badges still loading": "loading",
         "Detail: upcoming fixture": "detail-upcoming",
         "Detail: finished match": "detail-played",
-        "Detail: live match": "detail-live", "Detail: goalless": "detail-goalless"}
+        "Detail: live match": "detail-live", "Detail: goalless": "detail-goalless",
+        "Red club, 12-hour clock": "club-red", "Yellow club, live": "club-yellow",
+        "Green club, full time": "club-green"}
 by_name = dict(scenes)
 for name, stem in DOCS.items():
     with open(os.path.join(REPO, "docs", stem + ".svg"), "w") as f:

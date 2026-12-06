@@ -53,9 +53,11 @@ done
 [ "$got" -eq 0 ] && { echo "could not reach the board - try unplugging it"; exit 1; }
 
 echo "== uploading =="
-for f in main.py football_scores.py football_badges.py secrets.py Roboto-Medium.af BarlowCondensed-ExtraBold.af; do
+# Everything in device/ goes to the board's root, plus your secrets.py.
+for path in "$REPO"/device/*.py "$REPO"/device/*.af "$REPO/secrets.py"; do
+    f="$(basename "$path")"
     for _ in 1 2 3 4 5; do
-        if timeout 60 $MP fs cp "$REPO/$f" ":$f" >/dev/null 2>&1; then
+        if timeout 60 $MP fs cp "$path" ":$f" >/dev/null 2>&1; then
             echo "  $f"
             break
         fi

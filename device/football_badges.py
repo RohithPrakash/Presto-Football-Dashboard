@@ -109,27 +109,27 @@ def _read_exact(stream, count):
 
 @micropython.viper
 def _unfilter_kernel(line, prev, bpp: int, ftype: int):
-    l = ptr8(line)
+    cur = ptr8(line)
     p = ptr8(prev)
     n = int(len(line))
     if ftype == 1:
         for i in range(bpp, n):
-            l[i] = (l[i] + l[i - bpp]) & 0xFF
+            cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
     elif ftype == 2:
         for i in range(n):
-            l[i] = (l[i] + p[i]) & 0xFF
+            cur[i] = (cur[i] + p[i]) & 0xFF
     elif ftype == 3:
         for i in range(n):
             left = 0
             if i >= bpp:
-                left = l[i - bpp]
-            l[i] = (l[i] + ((left + p[i]) >> 1)) & 0xFF
+                left = cur[i - bpp]
+            cur[i] = (cur[i] + ((left + p[i]) >> 1)) & 0xFF
     elif ftype == 4:
         for i in range(n):
             a = 0
             c = 0
             if i >= bpp:
-                a = l[i - bpp]
+                a = cur[i - bpp]
                 c = p[i - bpp]
             b = p[i]
             pp = a + b - c
@@ -143,11 +143,11 @@ def _unfilter_kernel(line, prev, bpp: int, ftype: int):
             if pc < 0:
                 pc = 0 - pc
             if pa <= pb and pa <= pc:
-                l[i] = (l[i] + a) & 0xFF
+                cur[i] = (cur[i] + a) & 0xFF
             elif pb <= pc:
-                l[i] = (l[i] + b) & 0xFF
+                cur[i] = (cur[i] + b) & 0xFF
             else:
-                l[i] = (l[i] + c) & 0xFF
+                cur[i] = (cur[i] + c) & 0xFF
 
 
 def _unfilter(line, prev, bpp, ftype):
