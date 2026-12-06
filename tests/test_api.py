@@ -61,9 +61,10 @@ class FakeResponse:
     def close(self): pass
 
 
-def fake_get(url, headers=None):
+def fake_get(url, headers=None, timeout=None):
     calls.append(url)
     check("auth header sent", headers.get("X-Auth-Token"), "tok")
+    check("request has a timeout", timeout, fs.HTTP_TIMEOUT_S)
     for key, payload in script.items():
         if key.startswith("_"):
             continue
@@ -120,6 +121,10 @@ fs.next_live_poll = 0
 before = len(calls)
 fs.poll_live()
 check("live poll made one call", len(calls) - before, 1)
+live_now = clock["t"]
+check("live poll asks for a narrow window",
+      ("dateFrom=" + fs.date_string(live_now - 86400) in calls[-1],
+       "dateTo=" + fs.date_string(live_now + 86400) in calls[-1]), (True, True))
 
 feat, live = fs.featured_fixture()
 check("live match featured", (feat["id"], live), (900, True))
@@ -143,6 +148,48 @@ fs.poll_live()
 feat, live = fs.featured_fixture()
 check("half time still featured live", (feat["status"], live), ("PAUSED", True))
 fs.draw_screen()
+
+# --- an open detail view follows the live score, not its snapshot -----------
+fs.open_detail(dict(feat, gh=0, ga=0))
+drawn = []
+real_header = fs.draw_detail_header
+fs.draw_detail_header = lambda f, y: drawn.append(f) or 0
+fs.draw_detail()
+fs.draw_detail_header = real_header
+check("detail re-resolves by id", (drawn[0]["gh"], drawn[0]["ga"]), (1, 1))
+fs.close_detail()
+
+# --- a failed live poll retries soon, backs off, and marks the score stale --
+def down(url, headers=None, timeout=None):
+    calls.append(url)
+    raise OSError(110)
+
+
+sys.modules["requests"].get = down
+check("fresh score is not flagged", fs.live_age(feat), 0)
+gaps = []
+start = clock["t"]
+for _ in range(7):
+    fs.next_live_poll = 0
+    fs.state["recent_calls"] = []
+    fs.poll_live()
+    gaps.append(fs.next_live_poll - clock["t"])
+check("live retry backs off from 30s to the cap", gaps,
+      [30, 60, 120, 240, 480, 900, 900])
+check("failure kept against its source", fs.failures.get("live"), fs.OFFLINE)
+check("header says since when", fs.status_text(), "Offline since 14:10 - retrying")
+clock["t"] = start + 2 * 60
+check("one missed poll is not stale", fs.live_age(fs.featured_fixture()[0]), 0)
+clock["t"] = start + 4 * 60
+check("old live score flagged", fs.live_age(fs.featured_fixture()[0]), 4)
+fs.draw_screen()
+sys.modules["requests"].get = fake_get
+clock["t"] = start
+fs.next_live_poll = 0
+fs.state["recent_calls"] = []
+fs.poll_live()
+check("success resets the backoff", (fs.live_failures, fs.status_text()), (0, ""))
+check("success clears the stale flag", fs.live_age(fs.featured_fixture()[0]), 0)
 
 # --- full time: stored, and the next four still listed ----------------------
 clock["t"] = KICKOFF + 2 * 3600
@@ -207,7 +254,7 @@ fs.state["recent_calls"] = []
 # --- server errors surface clearly ------------------------------------------
 for code, expect in ((429, "Rate limited"), (403, "Token rejected"),
                      (401, "Token rejected"), (500, "HTTP 500")):
-    def erroring(url, headers=None, _code=code):
+    def erroring(url, headers=None, timeout=None, _code=code):
         calls.append(url)
         return FakeResponse({}, status=_code)
     sys.modules["requests"].get = erroring
@@ -220,7 +267,7 @@ for code, expect in ((429, "Rate limited"), (403, "Token rejected"),
 sys.modules["requests"].get = fake_get
 
 # a message field in a 200 body is an error too
-def message_body(url, headers=None):
+def message_body(url, headers=None, timeout=None):
     calls.append(url)
     return FakeResponse({"message": "The resource you are looking for does not exist."})
 
@@ -265,7 +312,7 @@ check("crest learned during lookup", fs.state["crests"].get(57), CREST.format(57
 check("numeric id costs nothing", fs.resolve_team(99), 99)
 
 # --- a failed refresh backs off instead of hammering ------------------------
-def failing(url, headers=None):
+def failing(url, headers=None, timeout=None):
     calls.append(url)
     raise OSError("network down")
 
@@ -291,6 +338,51 @@ fs.refresh_schedule()
 check("resumes after the backoff", len(calls) - before, 2)
 check("success schedules the long interval",
       fs.next_schedule_fetch - clock["t"], fs.SCHEDULE_REFRESH_S)
+
+# --- one team failing is not hidden by another's success ---------------------
+def chelsea_down(url, headers=None, timeout=None):
+    if "/teams/61/" in url:
+        calls.append(url)
+        raise OSError(110)
+    return fake_get(url, headers, timeout)
+
+
+fs.FAVOURITE_TEAMS = [CITY, CHELSEA]
+fs.failures.clear()
+fs.failures["live"] = fs.OFFLINE
+fs.state["recent_calls"] = []
+sys.modules["requests"].get = chelsea_down
+fs.refresh_schedule(force=True)
+check("failing team kept, others clear", (CHELSEA in fs.failures, CITY in fs.failures),
+      (True, False))
+check("a fixtures success leaves the live failure", "live" in fs.failures, True)
+check("failing team retried soon", fs.next_schedule_fetch - clock["t"], fs.SCHEDULE_RETRY_S)
+fs.failures.pop("live")
+check("still marked while it fails", fs.status_text(), "Offline since {} - retrying".format(
+    fs.format_time(*fs.civil_from_unix(clock["t"] + fs.tz_offset)[3:5])))
+fs.next_live_poll = 0
+fs.live_fixtures.clear()
+fs.state["results"] = {}
+fs.poll_live()                           # nothing on: clears only the live source
+check("a live pass does not clear a team's failure", CHELSEA in fs.failures, True)
+sys.modules["requests"].get = fake_get
+fs.state["recent_calls"] = []
+script["/teams/61/matches"] = {"matches": []}
+fs.refresh_schedule(force=True)
+check("recovers by itself", (fs.failures, fs.next_schedule_fetch - clock["t"]),
+      ({}, fs.SCHEDULE_REFRESH_S))
+fs.FAVOURITE_TEAMS = [CITY]
+
+# --- "Offline since" uses local time and the clock format ---------------------
+fs.failures[CITY] = fs.OFFLINE
+fs.fresh_at = NOW                        # 12:00 UTC, 13:00 local
+check("offline since, 24 hour", fs.status_text(), "Offline since 13:00 - retrying")
+fs.USE_24_HOUR = False
+check("offline since, 12 hour", fs.status_text(), "Offline since 1:00 PM - retrying")
+fs.USE_24_HOUR = True
+fs.failures[CITY] = "Token rejected (HTTP 403)"
+check("other errors keep their own words", fs.status_text(), "Token rejected (HTTP 403)")
+fs.failures.clear()
 
 print()
 if fails:

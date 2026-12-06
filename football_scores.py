@@ -17,8 +17,8 @@ Champions League, the Euros and the World Cup.
 
 Setup
 -----
-You will need "Roboto-Medium.af" and "football_badges.py" saved to your Presto
-alongside this script.
+You will need "Roboto-Medium.af", "BarlowCondensed-ExtraBold.af" and "football_badges.py"
+saved to your Presto alongside this script.
 
 Get a free token at https://www.football-data.org/client/register, then add
 the following to your secrets.py:
@@ -162,6 +162,13 @@ RESULT_HOLD_S = 24 * 60 * 60
 MIN_LIVE_INTERVAL_S = 60
 MAX_LIVE_INTERVAL_S = 15 * 60
 
+# After a failed live poll, try again this soon, doubling on each further
+# failure up to MAX_LIVE_INTERVAL_S.
+LIVE_RETRY_S = 30
+
+# Give up on a stalled request rather than freezing the screen, touch and LEDs.
+HTTP_TIMEOUT_S = 15
+
 # Leave this off when the dashboard runs on its own. If a host has the USB
 # serial port open but is not reading it, the CDC transmit buffer fills and
 # print() blocks forever - which looks exactly like the board having hung.
@@ -191,21 +198,37 @@ WIDTH, HEIGHT = display.get_bounds()
 vector = PicoVector(display)
 vector.set_antialiasing(ANTIALIAS_BEST)
 vector.set_transform(Transform())
-vector.set_font("Roboto-Medium.af", 24)
+# Words in Roboto Medium; numerals and short capitals in Barlow Condensed
+# ExtraBold, which carries only the glyphs below (digits tabular, 54/128 em
+# each). font() in the drawing code switches between them.
+BODY_FONT = "Roboto-Medium.af"
+HEAVY_FONT = "BarlowCondensed-ExtraBold.af"
+HEAVY_GLYPHS = "0123456789 :-'+.ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+vector.set_font(BODY_FONT, 24)
 vector.set_font_letter_spacing(100)
 vector.set_font_word_spacing(100)
 
 PANEL_RGB = (26, 30, 40)
+BACKGROUND_RGB = (12, 14, 20)
 
-BACKGROUND = display.create_pen(12, 14, 20)
+BACKGROUND = display.create_pen(*BACKGROUND_RGB)
 PANEL = display.create_pen(*PANEL_RGB)
 PANEL_EDGE = display.create_pen(44, 50, 64)
-TEXT = display.create_pen(234, 238, 246)
-MUTED = display.create_pen(126, 136, 156)
-ACCENT = display.create_pen(0, 214, 126)
+# 5.6:1 on PANEL, so secondary text in the fixture strip stays readable.
+MUTED = display.create_pen(140, 150, 168)
+# MUTED only reaches 4.3:1 on PANEL_EDGE; placeholder initials get 5.4:1.
+INITIALS = display.create_pen(160, 168, 186)
 LIVE_RED = display.create_pen(240, 72, 84)
 AMBER = display.create_pen(252, 182, 74)
 HOME = display.create_pen(96, 166, 255)
+
+# The ticket takes the club's colour, with whichever of these inks reads on it.
+INK_LIGHT_RGB = (240, 242, 246)
+INK_DARK_RGB = (14, 16, 22)
+INK_LIGHT = display.create_pen(*INK_LIGHT_RGB)
+INK_DARK = display.create_pen(*INK_DARK_RGB)
+BLANK_TICKET_RGB = (50, 56, 72)          # before a crest has given us a colour
+LIVE_CHIP = display.create_pen(196, 36, 52)   # 5.1:1 under INK_LIGHT
 
 MARGIN = 16
 
@@ -213,6 +236,11 @@ MARGIN = 16
 # it, so one size covers both the score panel and the fixture rows.
 BADGE_SIZE = 36
 BADGE_GAP = 12
+
+# The next opponent's crest on the ticket stub gets a bigger copy of its own.
+# Only that one team is converted at this size, so it costs one extra
+# download and decode each time the next opponent changes.
+HERO_BADGE = 64
 
 # --- Ambient LEDs -----------------------------------------------------------
 #
@@ -252,6 +280,7 @@ def log(*args):
 
 png = pngdec.PNG(display)
 badges = BadgeCache(BADGE_SIZE, PANEL_RGB, log=log)
+hero_badges = BadgeCache(HERO_BADGE, PANEL_RGB, log=log, limit=2)
 
 
 # --- Time helpers -----------------------------------------------------------
@@ -371,11 +400,11 @@ def civil_from_unix(ts):
 def format_time(hour, minute):
     if USE_24_HOUR:
         return "{:02d}:{:02d}".format(hour, minute)
-    suffix = "am" if hour < 12 else "pm"
+    suffix = "AM" if hour < 12 else "PM"   # upper case: the heavy face has no lowercase
     display_hour = hour % 12
     if display_hour == 0:
         display_hour = 12
-    return "{}:{:02d}{}".format(display_hour, minute, suffix)
+    return "{}:{:02d} {}".format(display_hour, minute, suffix)
 
 
 def format_duration(seconds):
@@ -449,7 +478,8 @@ def api_get(endpoint, params=None):
     log("GET", url)
     response = None
     try:
-        response = requests.get(url, headers={"X-Auth-Token": FOOTBALL_DATA_TOKEN})
+        response = requests.get(url, headers={"X-Auth-Token": FOOTBALL_DATA_TOKEN},
+                                timeout=HTTP_TIMEOUT_S)
         state["recent_calls"].append(now_unix())
 
         if response.status_code == 429:
@@ -470,6 +500,29 @@ def api_get(endpoint, params=None):
         raise ApiError(str(message))
 
     return payload
+
+
+def human_error(e):
+    """Short on-screen text for a failure; raw socket errors mean nothing to a reader."""
+    if isinstance(e, ApiError):
+        return str(e)
+    if isinstance(e, OSError):
+        return OFFLINE
+    return "Bad data from server - retrying"
+
+
+OFFLINE = "No connection - retrying"
+
+
+def status_text():
+    """The header's failure line, or "" while nothing is failing."""
+    if not failures:
+        return ""
+    messages = list(failures.values())
+    if OFFLINE in messages and fresh_at:
+        _, _, _, hour, minute, _ = civil_from_unix(fresh_at + tz_offset)
+        return "Offline since {} - retrying".format(format_time(hour, minute))
+    return messages[0]
 
 
 def slim_fixture(entry, favourite_id):
@@ -590,17 +643,18 @@ def date_string(ts):
     return "{:04d}-{:02d}-{:02d}".format(year, month, day)
 
 
-def fetch_team_matches(team_id):
+def fetch_team_matches(team_id, back=FIXTURE_LOOKBACK_DAYS, ahead=FIXTURE_WINDOW_DAYS):
     """One call per team: recent results, anything live, and what is next.
 
     The free tier has no "next N" shortcut, so we ask for a date window
     instead. Starting a couple of days back means a just-finished match is
     still in the response, which is what keeps a final score on screen.
+    Live polls pass a narrow window: the full one is ~120 days of JSON.
     """
     now = now_unix()
     payload = api_get("/teams/{}/matches".format(team_id), {
-        "dateFrom": date_string(now - FIXTURE_LOOKBACK_DAYS * 86400),
-        "dateTo": date_string(now + FIXTURE_WINDOW_DAYS * 86400),
+        "dateFrom": date_string(now - back * 86400),
+        "dateTo": date_string(now + ahead * 86400),
     })
     matches = payload.get("matches", [])
     fixtures = [slim_fixture(m, team_id) for m in matches]
@@ -616,7 +670,11 @@ schedule = {}            # team id -> list of upcoming fixtures
 live_fixtures = {}       # fixture id -> fixture currently being watched
 next_schedule_fetch = 0
 next_live_poll = 0
-status_message = ""
+live_failures = 0        # failed live polls in a row, for the retry backoff
+# Each failing source ("live", "loop", or a team's fixtures) -> its error text,
+# so a success elsewhere cannot hide it. Cleared only by that source's success.
+failures = {}
+fresh_at = 0             # when data last came in, for "Offline since"
 dirty = True             # set whenever something on screen has changed
 
 # --- Views ------------------------------------------------------------------
@@ -626,9 +684,13 @@ detail_fixture = None
 detail_scroll = 0
 detail_height = 0        # how tall the current detail content is
 detail_opened_at = 0
+detail_seen = False      # a match opened since boot: the header's tap hint goes
 detail_h2h = {}          # match id -> [past meetings], or [] for none, or
-                         # missing entirely while it has not been fetched
+                         # H2H_FAILED, or missing while it has not been fetched
 h2h_wanted = None        # match id whose head to head still needs fetching
+H2H_FAILED = "failed"
+H2H_RETRY_S = 60
+h2h_retry_at = 0
 
 # Rectangles the dashboard drew, as (x, y, w, h, fixture), so a touch can be
 # matched back to the card under it.
@@ -699,6 +761,19 @@ def queue_badges():
             if team_id and url:
                 wanted.append((team_id, url))
     badges.request(wanted)
+
+    # The upcoming ticket's opponent, when no live or held match takes the ticket.
+    if featured_fixture()[0] is None:
+        now = now_unix()
+        upcoming = [f for f in all_known_fixtures()
+                    if f["ts"] > now - PRE_KICKOFF_LEAD_S
+                    and f["status"] not in FINISHED and f["status"] not in ABANDONED]
+        if upcoming:
+            at_home = fixture_label(upcoming[0])[1]
+            team_id = upcoming[0]["away_id" if at_home else "home_id"]
+            url = state["crests"].get(team_id)
+            if team_id and url:
+                hero_badges.request([(team_id, url)])
 
 
 def is_watchable(fixture, now):
@@ -865,6 +940,10 @@ DETAIL_TIMEOUT_S = 90
 
 touch_down = False
 touch_start = (0, 0)
+# The panel does not latch, so a tap made entirely inside a blocking fetch or
+# crest decode is never seen; hold that work off this long after any touch.
+TOUCH_QUIET_S = 2
+last_touch_at = 0
 touch_last_y = 0
 touch_moved = False
 
@@ -878,13 +957,17 @@ def fixture_at(x, y):
 
 def open_detail(fixture):
     global view, detail_fixture, detail_scroll, detail_opened_at, dirty
-    global h2h_wanted
+    global h2h_wanted, detail_seen
     view = "detail"
+    detail_seen = True
     detail_fixture = fixture
     detail_scroll = 0
     detail_opened_at = now_unix()
     dirty = True
-    if fixture["id"] not in detail_h2h:
+    entry = detail_h2h.get(fixture["id"])
+    if entry is None:
+        detail_h2h.clear()               # keep only the open match's, not every one ever opened
+    if entry is None or entry == H2H_FAILED:
         h2h_wanted = fixture["id"]
     log("Opened detail for", fixture["home"], "v", fixture["away"])
 
@@ -901,10 +984,12 @@ def close_detail():
 def handle_touch():
     """Poll the screen and turn presses into taps and scrolls."""
     global touch_down, touch_start, touch_last_y, touch_moved
-    global detail_scroll, dirty, detail_opened_at
+    global detail_scroll, dirty, detail_opened_at, last_touch_at
 
     presto.touch_poll()
     x, y, touched = presto.touch_a
+    if touched:
+        last_touch_at = now_unix()
 
     if touched and not touch_down:
         touch_down = True
@@ -922,8 +1007,10 @@ def handle_touch():
         if view == "detail" and touch_moved:
             overflow = scroll_overflow(detail_height)
             if overflow:
-                detail_scroll = min(max(0, detail_scroll + (touch_last_y - y)), overflow)
-                dirty = True
+                scrolled = min(max(0, detail_scroll + (touch_last_y - y)), overflow)
+                if scrolled != detail_scroll:    # pinned at an end: no redraw
+                    detail_scroll = scrolled
+                    dirty = True
             detail_opened_at = now_unix()
         touch_last_y = y
         return
@@ -939,6 +1026,12 @@ def handle_touch():
             fixture = fixture_at(*touch_start)
             if fixture is not None:
                 open_detail(fixture)
+
+
+def touch_idle():
+    """Poll touch, then say whether work that can block may run now."""
+    handle_touch()
+    return not touch_down and now_unix() - last_touch_at >= TOUCH_QUIET_S
 
 
 def fetch_h2h(match_id):
@@ -970,8 +1063,8 @@ def fetch_h2h(match_id):
 
 def poll_h2h():
     """Fetch the head to head a detail view is waiting on, if any."""
-    global h2h_wanted, dirty
-    if h2h_wanted is None:
+    global h2h_wanted, h2h_retry_at, dirty
+    if h2h_wanted is None or now_unix() < h2h_retry_at:
         return
     if calls_in_last_minute() >= REQUESTS_PER_MINUTE - 1:
         return                           # leave room for the live polling
@@ -981,7 +1074,9 @@ def poll_h2h():
         detail_h2h[match_id] = fetch_h2h(match_id)
     except (ApiError, OSError, ValueError, KeyError) as e:
         log("Head to head failed:", e)
-        detail_h2h[match_id] = []        # show "no meetings" rather than hang
+        detail_h2h[match_id] = H2H_FAILED  # say so, and try again in a minute
+        h2h_wanted = match_id
+        h2h_retry_at = now_unix() + H2H_RETRY_S
     dirty = True
 
 
@@ -1005,7 +1100,7 @@ def live_interval():
 # --- Update logic -----------------------------------------------------------
 
 def refresh_schedule(force=False):
-    global next_schedule_fetch, status_message, dirty
+    global next_schedule_fetch, fresh_at, dirty
 
     now = now_unix()
     if not force and now < next_schedule_fetch:
@@ -1026,18 +1121,21 @@ def refresh_schedule(force=False):
                     fixture["finished_at"] = fixture["ts"]
                     state["results"][str(fixture["id"])] = fixture
             schedule[team_id] = [f for f in fixtures if f["status"] not in FINISHED]
+            failures.pop(team, None)
             fetched_any = True
         except (ApiError, OSError, ValueError, KeyError) as e:
-            status_message = "Fixtures: {}".format(e)
+            failures[team] = human_error(e)
             log("Schedule fetch failed for", team, "-", e)
 
     # Always set the next attempt, successful or not - otherwise a failure
-    # would be retried on every pass of the main loop.
-    next_schedule_fetch = now + (SCHEDULE_REFRESH_S if fetched_any else SCHEDULE_RETRY_S)
+    # would be retried on every pass of the main loop. Any team still failing
+    # brings it forward, so its fixtures are not left stale for hours.
+    failing = any(team in failures for team in FAVOURITE_TEAMS)
+    next_schedule_fetch = now + (SCHEDULE_RETRY_S if failing else SCHEDULE_REFRESH_S)
+    dirty = True
 
     if fetched_any:
-        status_message = ""
-        dirty = True
+        fresh_at = now
         # A fixture we were watching may have vanished (postponed, or simply
         # played) - drop anything that is no longer live.
         for fixture_id in list(live_fixtures):
@@ -1048,7 +1146,7 @@ def refresh_schedule(force=False):
 
 def poll_live():
     """Fetch every in-progress match in a single call."""
-    global next_live_poll, status_message, dirty
+    global next_live_poll, live_failures, fresh_at, dirty
 
     now = now_unix()
     if now < next_live_poll:
@@ -1057,6 +1155,8 @@ def poll_live():
     watching = [f for f in all_known_fixtures() if is_watchable(f, now)]
     if not watching:
         next_live_poll = now + 60
+        if failures.pop("live", None):   # nothing left to retry
+            dirty = True
         return
 
     # Which teams have something worth watching right now. football-data has
@@ -1072,18 +1172,24 @@ def poll_live():
     failed = False
     for team_id in teams_playing:
         try:
-            updated.extend(fetch_team_matches(team_id))
+            # Watched matches all sit within a day of now (see is_watchable).
+            updated.extend(fetch_team_matches(team_id, 1, 1))
         except (ApiError, OSError, ValueError, KeyError) as e:
-            status_message = "Live: {}".format(e)
+            failures["live"] = human_error(e)
             log("Live poll failed:", e)
             failed = True
             break
 
     if failed:
-        next_live_poll = now + MAX_LIVE_INTERVAL_S
+        # Retry soon - a live score must not sit frozen for the full interval.
+        next_live_poll = now + min(MAX_LIVE_INTERVAL_S, LIVE_RETRY_S << min(live_failures, 5))
+        live_failures += 1
+        dirty = True
         return
 
-    status_message = ""
+    live_failures = 0
+    failures.pop("live", None)
+    fresh_at = now
     dirty = True
     needs_reschedule = False
     watched_ids = [f["id"] for f in watching]
@@ -1096,6 +1202,7 @@ def poll_live():
             if known["id"] == fixture["id"]:
                 fixture["fav"] = known["fav"]
                 break
+        fixture["seen"] = now            # when this score was last confirmed
         live_fixtures[fixture["id"]] = fixture
 
         if fixture["status"] in FINISHED:
@@ -1116,7 +1223,48 @@ def poll_live():
         refresh_schedule(force=True)
 
 
+def live_age(fixture):
+    """Minutes since a live score was confirmed, or 0 while it is still fresh."""
+    now = now_unix()
+    age = now - fixture.get("seen", now)
+    # Two missed polls, so one quick failed retry does not flag it.
+    return age // 60 if age > 2 * live_interval() + 60 else 0
+
+
 # --- Drawing ----------------------------------------------------------------
+#
+# The screen is a ticket for the next match, printed in the club's colour.
+# Before kick off it carries the countdown; once the match is on
+# the same ticket becomes the scoreboard. Later fixtures sit beneath it as a
+# strip of stubs on dark card stock.
+
+current_font = BODY_FONT
+heavy_missing = False
+
+
+def font(size, heavy=False):
+    """Pick a face and size. set_font loads the file, so only on a change."""
+    global current_font, heavy_missing
+    name = HEAVY_FONT if heavy and not heavy_missing else BODY_FONT
+    if name == current_font:
+        vector.set_font_size(size)
+        return
+    try:
+        vector.set_font(name, size)
+    except (OSError, ValueError):
+        # BarlowCondensed-ExtraBold.af not uploaded: carry on in Medium rather than fail
+        # every redraw.
+        heavy_missing = True
+        name = BODY_FONT
+        vector.set_font(name, size)
+    vector.set_font_letter_spacing(100)
+    current_font = name
+
+
+def heavy(size, text):
+    """The heavy face for text it has glyphs for, Medium for anything else."""
+    font(size, all(ch in HEAVY_GLYPHS for ch in text))
+
 
 def rounded_rect(x, y, w, h, radius, pen):
     display.set_pen(pen)
@@ -1125,18 +1273,32 @@ def rounded_rect(x, y, w, h, radius, pen):
     vector.draw(shape)
 
 
+def disc(x, y, r, pen):
+    display.set_pen(pen)
+    shape = Polygon()
+    shape.circle(x, y, r)
+    vector.draw(shape)
+
+
 def fit_text(text, max_width):
     """Trim text with an ellipsis until it fits."""
     if vector.measure_text(text)[2] <= max_width:
         return text
-    while text and vector.measure_text(text + ".")[2] > max_width:
+    # Three dots: one reads as an abbreviation ("Nottingham Fo."), and the
+    # fonts have no ellipsis glyph.
+    while text and vector.measure_text(text + "...")[2] > max_width:
         text = text[:-1]
-    return text.rstrip() + "."
+    return text.rstrip() + "..."
 
 
 def draw_right(text, right_x, y):
     width = vector.measure_text(text)[2]
     vector.text(text, int(right_x - width), y)
+
+
+def draw_centred(text, centre_x, y):
+    width = vector.measure_text(text)[2]
+    vector.text(text, int(centre_x - width / 2), y)
 
 
 def initials_for(name):
@@ -1146,30 +1308,63 @@ def initials_for(name):
     return name[:3].upper() if name else "?"
 
 
-def draw_badge(team_id, name, x, y):
-    """The team's badge, or its initials while the badge is still coming."""
-    blob = badges.buffer(team_id)
-    if blob:
-        width, height = badges.size_of(team_id)
+def draw_badge(team_id, name, x, y, cache=None):
+    """The team's badge, or its initials while the badge is still coming.
+
+    `cache` picks the size; the hero crest falls back to the small one, centred,
+    while its bigger copy is still being converted.
+    """
+    cache = cache or badges
+    box = cache.size
+    for source in (cache, badges):
+        blob = source.buffer(team_id)
+        if not blob:
+            continue
+        width, height = source.size_of(team_id)
         try:
             png.open_RAM(blob)
-            png.decode(x + (BADGE_SIZE - width) // 2, y + (BADGE_SIZE - height) // 2)
+            png.decode(x + (box - width) // 2, y + (box - height) // 2)
             return
         except (OSError, RuntimeError, ValueError) as e:
             log("Badge would not draw:", team_id, "-", e)
-            badges.forget(team_id)
+            source.forget(team_id)
 
-    radius = BADGE_SIZE // 2
-    display.set_pen(PANEL_EDGE)
-    disc = Polygon()
-    disc.circle(x + radius, y + radius, radius)
-    vector.draw(disc)
+    radius = box // 2
+    disc(x + radius, y + radius, radius, PANEL_EDGE)
 
     text = initials_for(name)
-    vector.set_font_size(15)
-    display.set_pen(MUTED)
-    width = vector.measure_text(text)[2]
-    vector.text(text, int(x + radius - width / 2), y + radius + 5)
+    # Three letters spill past the disc at full size; step down until they fit.
+    size = box * 5 // 12
+    font(size)
+    while size > 10 and vector.measure_text(text)[2] > box - 8:
+        size -= 1
+        font(size)
+    display.set_pen(INITIALS)
+    draw_centred(text, x + radius, y + radius + size // 3)
+
+
+def crest_edge(team_id):
+    """A ring in the crest's own colour, lifted to 3:1, when that colour would
+    vanish on card stock (Spurs navy, Juventus black); otherwise None."""
+    colour = team_colour(team_id)
+    if colour is None or contrast(colour, PANEL_RGB) >= 1.5:
+        return None
+    return display.create_pen(*visible_colour(colour, PANEL_RGB))
+
+
+def draw_crest_well(team_id, name, cx, cy, cache=None):
+    """A crest on a plate of card stock: crests are flattened onto PANEL_RGB,
+    and the plate is square so the decoded image's corners stay inside it.
+    The plate can only be card stock, so a dark crest gets a ring instead."""
+    box = (cache or badges).size
+    pad = 6 if cache is hero_badges else 4
+    radius = 10 if cache is hero_badges else 8
+    left, top, side = cx - box // 2 - pad, cy - box // 2 - pad, box + 2 * pad
+    edge = crest_edge(team_id)
+    if edge is not None:
+        rounded_rect(left - 2, top - 2, side + 4, side + 4, radius + 2, edge)
+    rounded_rect(left, top, side, side, radius, PANEL)
+    draw_badge(team_id, name, cx - box // 2, cy - box // 2, cache)
 
 
 def fixture_label(fixture):
@@ -1180,15 +1375,19 @@ def fixture_label(fixture):
     return fixture["away"], True
 
 
+def competition_line(fixture):
+    """The competition, led by the followed club when there are several:
+    "vs Chelsea" alone does not say whose match it is."""
+    if len(FAVOURITE_TEAMS) < 2:
+        return fixture["league"]
+    ours = fixture["home"] if fixture.get("fav") == fixture["home_id"] else fixture["away"]
+    return "{} - {}".format(ours, fixture["league"])
+
+
 def fixture_when(fixture):
     """'Sat 27 Sep' and '15:00' in the user's timezone."""
     year, month, day, hour, minute, weekday = civil_from_unix(fixture["ts"] + tz_offset)
-
-    local_now = now_unix() + tz_offset
-    ny, nm, nd = civil_from_unix(local_now)[0:3]
-    today = days_from_civil(ny, nm, nd)
-    delta = days_from_civil(year, month, day) - today
-
+    delta = days_until(fixture["ts"])
     if delta == 0:
         date_text = "Today"
     elif delta == 1:
@@ -1198,133 +1397,400 @@ def fixture_when(fixture):
     return date_text, format_time(hour, minute)
 
 
+def days_until(ts):
+    """Calendar days from today to a timestamp, in the user's timezone."""
+    year, month, day = civil_from_unix(ts + tz_offset)[0:3]
+    ny, nm, nd = civil_from_unix(now_unix() + tz_offset)[0:3]
+    return days_from_civil(year, month, day) - days_from_civil(ny, nm, nd)
+
+
+def split_time(text):
+    """'19:45' -> ('19:45', ''), '7:45 PM' -> ('7:45', 'PM')."""
+    if text[-1:] == "M":
+        return text[:-3], text[-2:]
+    return text, ""
+
+
+def countdown_parts(fixture, now):
+    """(kicker, big, unit, subline) for the upcoming ticket."""
+    seconds = fixture["ts"] - now
+    date_text, time_text = fixture_when(fixture)
+    hour = civil_from_unix(fixture["ts"] + tz_offset)[3]
+    days = days_until(fixture["ts"])
+    big, unit = split_time(time_text)
+
+    if seconds <= 0:
+        return "KICK OFF " + time_text.upper(), "NOW", "", "Waiting for the first score"
+    if seconds < 3600:
+        return "KICK OFF IN", str(max(1, seconds // 60)), "MIN", "Today  " + time_text
+    if days == 0:
+        kicker = "TONIGHT" if hour >= 17 else "TODAY"
+        return kicker, big, unit, "Kick off " + format_duration(seconds)
+    if days == 1:
+        return "TOMORROW", big, unit, "Kick off " + format_duration(seconds)
+    return "KICK OFF IN", str(days), "DAYS", "{}  {}".format(date_text, time_text)
+
+
+# --- Colour ---------------------------------------------------------------
+
+def luminance(colour):
+    total = 0
+    for value, weight in zip(colour, (0.2126, 0.7152, 0.0722)):
+        value /= 255
+        value = value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+        total += weight * value
+    return total
+
+
+def contrast(first, second):
+    a, b = luminance(first), luminance(second)
+    if a < b:
+        a, b = b, a
+    return (a + 0.05) / (b + 0.05)
+
+
+def blend(first, second, amount):
+    """`amount` of the way from first to second."""
+    return tuple(int(a + (b - a) * amount) for a, b in zip(first, second))
+
+
+def visible_colour(colour, background=BACKGROUND_RGB, ratio=3):
+    """Lighten a colour towards white until it reads at `ratio`:1 on the background."""
+    needed = ratio * (luminance(background) + 0.05) - 0.05
+    while luminance(colour) < needed:
+        colour = tuple(c + (255 - c + 3) // 4 for c in colour)
+    return colour
+
+
+def team_pen(team_id, fallback):
+    """A pen in the club's colour, falling back when no crest has arrived."""
+    colour = team_colour(team_id)
+    if colour is None:
+        return fallback
+    # Dark crests (Man City navy) vanish on the background otherwise.
+    return display.create_pen(*visible_colour(colour))
+
+
+def ticket_palette(team_id):
+    """Pens (field, ink, soft ink, bar track) for a ticket in this club's colour.
+
+    Any club, so nothing is assumed about the colour: the ink is whichever of
+    light or dark reads at 4.5:1, and the field is nudged until it does and
+    until the ticket still stands out from the background.
+    """
+    field = team_colour(team_id) if team_id is not None else None
+    if field is None:
+        field = BLANK_TICKET_RGB
+    dark_ratio = contrast(field, INK_DARK_RGB)
+    if dark_ratio >= 4.5 and dark_ratio > contrast(field, INK_LIGHT_RGB):
+        ink = INK_DARK_RGB
+    else:
+        ink = INK_LIGHT_RGB
+        while contrast(field, ink) < 4.5:
+            field = blend(field, (0, 0, 0), 0.15)
+        while contrast(field, BACKGROUND_RGB) < 1.6:
+            lifted = blend(field, (255, 255, 255), 0.08)
+            if contrast(lifted, ink) < 4.5:
+                break
+            field = lifted
+    soft = ink
+    for amount in (0.4, 0.3, 0.2):       # as quiet as 4.5:1 allows
+        candidate = blend(ink, field, amount)
+        if contrast(candidate, field) >= 4.5:
+            soft = candidate
+            break
+    track = blend(field, ink, 0.3)
+    return (display.create_pen(*field), display.create_pen(*ink),
+            display.create_pen(*soft), display.create_pen(*track))
+
+
+def draw_chip(text, cx, baseline, fill, ink):
+    """A word on a filled pill, so it reads whatever the ticket colour is."""
+    font(14)
+    width = vector.measure_text(text)[2]
+    rounded_rect(int(cx - width / 2) - 10, baseline - 17, int(width) + 20, 24, 12, fill)
+    display.set_pen(ink)
+    vector.text(text, int(cx - width / 2), baseline)
+
+
+def draw_perforation_v(x, top, bottom):
+    """Notches top and bottom and a dashed seam between, punched to the ground."""
+    disc(x, top, NOTCH_R, BACKGROUND)
+    disc(x, bottom, NOTCH_R, BACKGROUND)
+    display.set_pen(BACKGROUND)
+    for y in range(top + NOTCH_R + 6, bottom - NOTCH_R - 4, 12):
+        display.rectangle(x - 1, y, 2, 6)
+
+
+def draw_perforation_h(y, left, right, notches=False):
+    if notches:
+        disc(left, y, NOTCH_R, BACKGROUND)
+        disc(right, y, NOTCH_R, BACKGROUND)
+    display.set_pen(BACKGROUND)
+    for x in range(left + NOTCH_R + 6, right - NOTCH_R - 4, 14):
+        display.rectangle(x, y - 1, 7, 2)
+
+
+# --- Home screen ----------------------------------------------------------
+
+TICKET_TOP = 44
+TICKET_H = 212
+STUB_W = 128
+PERFORATION_X = WIDTH - MARGIN - STUB_W
+STUB_CX = WIDTH - MARGIN - STUB_W // 2
+BODY_X = MARGIN + 20
+BODY_RIGHT = PERFORATION_X - 20
+NOTCH_R = 9
+LIST_TOP = TICKET_TOP + TICKET_H + 12
+ROW_H = 52
+LIST_ROWS = 4
+
+
 def draw_header():
     local_now = now_unix() + tz_offset
-    _, _, _, hour, minute, _ = civil_from_unix(local_now)
+    _, month, day, hour, minute, weekday = civil_from_unix(local_now)
 
-    vector.set_font_size(20)
-    display.set_pen(MUTED)
-    vector.text("FOOTBALL", MARGIN, 30)
-
-    display.set_pen(TEXT)
-    draw_right(format_time(hour, minute), WIDTH - MARGIN, 30)
+    font(22)
+    display.set_pen(INK_LIGHT)
+    clock = format_time(hour, minute)
+    draw_right(clock, WIDTH - MARGIN, 28)
+    right = WIDTH - MARGIN - vector.measure_text(clock)[2] - 16
 
     # A quiet note while badges are still arriving, so a first run looks like
-    # progress rather than a fault.
-    vector.set_font_size(14)
-    display.set_pen(MUTED)
-    if badges.pending:
-        draw_right("{} badges loading".format(len(badges.pending)),
-                   WIDTH - MARGIN, 48)
+    # progress rather than a fault; otherwise, until a match has been opened
+    # once since boot, how to reach the detail view.
+    status = status_text()
+    loading = len(badges.pending) + len(hero_badges.pending)
+    note = ""
+    if loading:
+        note = "{} badges loading".format(loading)
+    elif touch_targets and not detail_seen and not status:
+        note = "Tap a match for details"
+    if note:
+        font(15)
+        display.set_pen(MUTED)
+        draw_right(note, right, 27)
+        right -= vector.measure_text(note)[2] + 16
 
-    if status_message:
+    if status:
+        font(16)
         display.set_pen(AMBER)
-        vector.text(fit_text(status_message, WIDTH - 2 * MARGIN), MARGIN, 48)
-
-
-def draw_score_line(team_id, name, goals, y, is_favourite, dim):
-    badge_x = MARGIN + 14
-    text_x = badge_x + BADGE_SIZE + BADGE_GAP
-    draw_badge(team_id, name, badge_x, y - 26)
-
-    vector.set_font_size(28)
-    display.set_pen(ACCENT if is_favourite else (MUTED if dim else TEXT))
-    vector.text(fit_text(name, WIDTH - MARGIN - 60 - text_x), text_x, y)
-
-    vector.set_font_size(32)
-    display.set_pen(TEXT)
-    draw_right("-" if goals is None else str(goals), WIDTH - MARGIN - 14, y)
-
-
-def draw_featured(fixture, is_live, y, height):
-    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, height, 12, PANEL)
-    touch_targets.append((MARGIN, y, WIDTH - 2 * MARGIN, height, fixture))
-
-    vector.set_font_size(16)
-    display.set_pen(MUTED)
-    vector.text(fit_text(fixture["league"].upper(), WIDTH - 2 * MARGIN - 130),
-                MARGIN + 14, y + 28)
-
-    # Status badge: a live minute, or the full time marker.
-    if is_live:
-        elapsed = fixture.get("elapsed")
-        if fixture["status"] == "PAUSED":
-            badge = "HALF TIME"
-        elif elapsed is not None:
-            badge = "{}'".format(elapsed)
-        else:
-            badge = "LIVE"
-        badge_pen = LIVE_RED
+        vector.text(fit_text("! " + status, right - MARGIN), MARGIN, 27)
     else:
-        badge = "FULL TIME"
-        badge_pen = MUTED
-
-    display.set_pen(badge_pen)
-    if is_live:
-        dot = Polygon()
-        dot.circle(WIDTH - MARGIN - 20, y + 22, 5)
-        vector.draw(dot)
-    draw_right(badge, WIDTH - MARGIN - (32 if is_live else 14), y + 28)
-
-    favourite = fixture.get("fav")
-    draw_score_line(fixture["home_id"], fixture["home"], fixture["gh"], y + 78,
-                    fixture["home_id"] == favourite, not is_live)
-    draw_score_line(fixture["away_id"], fixture["away"], fixture["ga"], y + 124,
-                    fixture["away_id"] == favourite, not is_live)
+        font(18)
+        display.set_pen(MUTED)
+        vector.text("{} {} {}".format(DAY_NAMES[weekday], day, MONTH_NAMES[month - 1]),
+                    MARGIN, 28)
 
 
-def draw_fixture_row(fixture, y, height, emphasise):
-    # The two text lines are placed proportionally so a row reads the same
-    # whether we are showing four of them beneath a score or five on their own.
-    inner = height - 8
-    line_one = y + int(inner * 0.45)
-    line_two = y + int(inner * 0.82)
+def draw_ticket_shape(field, y=TICKET_TOP, height=TICKET_H, stub=True):
+    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, height, 12, field)
+    if stub:                             # no perforation without a seam
+        draw_perforation_v(PERFORATION_X, y, y + height)
 
-    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, inner, 10, PANEL)
-    touch_targets.append((MARGIN, y, WIDTH - 2 * MARGIN, inner, fixture))
+
+def draw_upcoming_ticket(fixture, now):
+    """The next match: countdown on the body, opponent's crest on the stub."""
+    y = TICKET_TOP
+    field, ink, soft, _track = ticket_palette(fixture.get("fav"))
+    draw_ticket_shape(field)
+    touch_targets.append((MARGIN, y, WIDTH - 2 * MARGIN, TICKET_H, fixture))
 
     opponent, at_home = fixture_label(fixture)
-    opponent_id = fixture["home_id"] if not at_home else fixture["away_id"]
-    date_text, time_text = fixture_when(fixture)
+    opponent_id = fixture["away_id"] if at_home else fixture["home_id"]
+    kicker, big, unit, subline = countdown_parts(fixture, now)
+    room = BODY_RIGHT - BODY_X
 
-    # Home/away marker down the left edge.
-    display.set_pen(HOME if at_home else PANEL_EDGE)
-    marker = Polygon()
-    marker.rectangle(MARGIN, y + 8, 4, inner - 16, (2, 2, 2, 2))
-    vector.draw(marker)
+    font(14)
+    display.set_pen(soft)
+    vector.text(fit_text(competition_line(fixture).upper(), room), BODY_X, y + 32)
+    vector.text(kicker, BODY_X, y + 94)
+    font(17)
+    vector.text(fit_text(subline, room), BODY_X, y + 198)
+    font(24)
+    display.set_pen(ink)
+    vector.text(fit_text("{} {}".format("vs" if at_home else "at", opponent), room),
+                BODY_X, y + 66)
 
-    draw_badge(opponent_id, opponent, MARGIN + 14, y + (inner - BADGE_SIZE) // 2)
-    text_x = MARGIN + 14 + BADGE_SIZE + BADGE_GAP
-    text_room = WIDTH - MARGIN - 90 - text_x
+    draw_crest_well(opponent_id, opponent, STUB_CX, y + 88, hero_badges)
 
-    vector.set_font_size(22 if emphasise else 20)
-    display.set_pen(TEXT)
-    label = "{} {}".format("vs" if at_home else "at", opponent)
-    vector.text(fit_text(label, text_room), text_x, line_one)
-
-    vector.set_font_size(22)
-    display.set_pen(ACCENT if emphasise else TEXT)
-    draw_right(time_text, WIDTH - MARGIN - 14, line_one)
-
-    vector.set_font_size(15)
-    display.set_pen(MUTED)
-    vector.text(fit_text(fixture["league"], text_room), text_x, line_two)
-    draw_right(date_text, WIDTH - MARGIN - 14, line_two)
+    display.set_pen(ink)
+    heavy(22, "AWAY")
+    draw_centred("HOME" if at_home else "AWAY", STUB_CX, y + 168)
+    heavy(100, big)
+    vector.text(big, BODY_X - 2, y + 166)
+    if unit:
+        left = BODY_X - 2 + vector.measure_text(big)[2] + 16   # a space at this size
+        heavy(36, unit)
+        vector.text(unit, int(left), y + 166)
 
 
-def draw_empty(y):
-    vector.set_font_size(20)
-    display.set_pen(MUTED)
-    message = "No fixtures found" if FAVOURITE_TEAMS else "Set FAVOURITE_TEAMS in secrets.py"
-    vector.text(fit_text(message, WIDTH - 2 * MARGIN), MARGIN, y)
+def live_badge(fixture):
+    """(chip text, big stub text, fraction of 90 minutes) for a match on now."""
+    elapsed = fixture.get("elapsed")
+    if fixture["status"] == "PAUSED":
+        return "HALF TIME", "HT", 0.5
+    if elapsed is not None:
+        return "LIVE", "{}'".format(elapsed), min(elapsed, 90) / 90
+    return "LIVE", "ON", 0
+
+
+def draw_score_ticket(fixture, is_live):
+    """A match on now, or a held result: scoreboard body, minute on the stub."""
+    y = TICKET_TOP
+    field, ink, soft, track = ticket_palette(fixture.get("fav"))
+    draw_ticket_shape(field)
+    touch_targets.append((MARGIN, y, WIDTH - 2 * MARGIN, TICKET_H, fixture))
+
+    font(14)
+    display.set_pen(soft)
+    vector.text(fit_text(fixture["league"].upper(), BODY_RIGHT - BODY_X), BODY_X, y + 32)
+
+    # The half time score says which half the goals came in.
+    if (fixture.get("gh_ht") is not None and fixture.get("ga_ht") is not None
+            and fixture["status"] != "PAUSED"):
+        font(15)
+        vector.text("HALF TIME  {} - {}".format(fixture["gh_ht"], fixture["ga_ht"]),
+                    BODY_X, y + 200)
+
+    rows = ((fixture["home_id"], fixture["home"], fixture["gh"], y + 78),
+            (fixture["away_id"], fixture["away"], fixture["ga"], y + 148))
+    for team_id, name, _goals, cy in rows:
+        draw_crest_well(team_id, name, BODY_X + 22, cy)
+
+    # A result quietens the losing side; the numbers still say who won. An
+    # old live score is quietened whole, so it does not read as current.
+    age = live_age(fixture) if is_live else 0
+    if age:
+        ink = soft
+    pens = [ink, ink]
+    home_goals, away_goals = fixture["gh"], fixture["ga"]
+    if not is_live and home_goals is not None and away_goals is not None:
+        if home_goals != away_goals:
+            pens[0 if home_goals < away_goals else 1] = soft
+
+    heavy(80, "0")                      # cap height 46: centred on the crest
+    widths = []
+    for (_team_id, _name, goals, cy), pen in zip(rows, pens):
+        text = "-" if goals is None else str(goals)
+        widths.append(vector.measure_text(text)[2])
+        display.set_pen(pen)
+        draw_right(text, BODY_RIGHT, cy + 23)
+
+    font(22)
+    for (_team_id, name, _goals, cy), width, pen in zip(rows, widths, pens):
+        display.set_pen(pen)
+        vector.text(fit_text(name, BODY_RIGHT - width - 14 - (BODY_X + 56)),
+                    BODY_X + 56, cy + 8)
+
+    # The stub: status, the minute, how far through the ninety it is.
+    if is_live:
+        chip, big, progress = live_badge(fixture)
+        draw_chip(chip, STUB_CX, y + 42, LIVE_CHIP, INK_LIGHT)
+    else:
+        chip, big, progress = "FULL TIME", "FT", 1
+        font(14)
+        display.set_pen(soft)
+        draw_centred(chip, STUB_CX, y + 42)
+
+    if is_live and not age:              # how far through the ninety minutes
+        bar_w = 88
+        rounded_rect(STUB_CX - bar_w // 2, y + 140, bar_w, 6, 3, track)
+        if progress:
+            rounded_rect(STUB_CX - bar_w // 2, y + 140, max(6, int(bar_w * progress)), 6, 3, ink)
+
+    if age:                              # do not pass an old score off as current
+        draw_chip("{} MIN OLD".format(age), STUB_CX, y + 186, AMBER, INK_DARK)
+
+    display.set_pen(ink)
+    heavy(64 if len(big) <= 3 else 52, big)
+    draw_centred(big, STUB_CX, y + 118)
+
+
+def draw_empty_ticket():
+    """No match to show: a lone ticket, centred on the stand, that says what
+    is missing, for which club, and when it will look again."""
+    y = (TICKET_TOP + HEIGHT - TICKET_H) // 2
+    club_id = next(iter(schedule), None)     # the club's colour, once its crest is in
+    field, ink, soft, _track = ticket_palette(club_id)
+    named = [str(team) for team in FAVOURITE_TEAMS if not isinstance(team, int)]
+    clubs = ", ".join(named) or ("YOUR CLUB" if len(FAVOURITE_TEAMS) == 1 else "YOUR CLUBS")
+    if not FAVOURITE_TEAMS:
+        clubs, big, line = "SETUP", "NO TEAMS", "Set FAVOURITE_TEAMS in secrets.py"
+    elif failures:
+        big, line = "NO FIXTURES YET", "The fixture list did not load"
+    else:
+        big, line = "NO FIXTURES", "Nothing in the next {} days".format(FIXTURE_WINDOW_DAYS)
+    stub = bool(FAVOURITE_TEAMS) and next_schedule_fetch > now_unix()
+    draw_ticket_shape(field, y, stub=stub)
+    room = (BODY_RIGHT if stub else WIDTH - BODY_X) - BODY_X
+
+    font(14)
+    display.set_pen(soft)
+    vector.text(fit_text(clubs.upper(), room), BODY_X, y + 32)
+    font(17)
+    vector.text(fit_text(line, room), BODY_X, y + 160)
+
+    if stub:                             # the stub carries when it looks again
+        _, _, _, hour, minute, _ = civil_from_unix(next_schedule_fetch + tz_offset)
+        font(14)
+        draw_centred("CHECKS AGAIN", STUB_CX, y + 92)
+        when = format_time(hour, minute).upper()
+        display.set_pen(ink)
+        heavy(40, when)
+        draw_centred(when, STUB_CX, y + 136)
+
+    display.set_pen(ink)
+    size = 64
+    heavy(size, big)
+    while size > 40 and vector.measure_text(big)[2] > room:   # "NO FIXTURES YET"
+        size -= 4
+        heavy(size, big)
+    vector.text(big, BODY_X - 2, y + 118)
+
+
+def draw_fixture_list(rows, top):
+    """Later fixtures as a strip of stubs, a perforation between each."""
+    if not rows:
+        return
+    rounded_rect(MARGIN, top, WIDTH - 2 * MARGIN, len(rows) * ROW_H, 12, PANEL)
+    text_x = MARGIN + 12 + BADGE_SIZE + BADGE_GAP
+    room = WIDTH - MARGIN - 12 - 96 - text_x
+    times = []
+
+    for index, fixture in enumerate(rows):
+        row_top = top + index * ROW_H
+        touch_targets.append((MARGIN, row_top, WIDTH - 2 * MARGIN, ROW_H, fixture))
+        if index:
+            draw_perforation_h(row_top, MARGIN, WIDTH - MARGIN)
+
+        opponent, at_home = fixture_label(fixture)
+        opponent_id = fixture["away_id"] if at_home else fixture["home_id"]
+        date_text, time_text = fixture_when(fixture)
+        times.append((" ".join(split_time(time_text)).strip(), row_top + 25))
+
+        draw_crest_well(opponent_id, opponent, MARGIN + 12 + BADGE_SIZE // 2, row_top + ROW_H // 2)
+
+        font(19)
+        display.set_pen(INK_LIGHT)
+        vector.text(fit_text("{} {}".format("vs" if at_home else "at", opponent), room),
+                    text_x, row_top + 24)
+        font(14)
+        display.set_pen(MUTED)
+        vector.text(fit_text(competition_line(fixture), room), text_x, row_top + 43)
+        draw_right(date_text, WIDTH - MARGIN - 14, row_top + 43)
+
+    # All the kick off times in one go, so the face switches once.
+    display.set_pen(INK_LIGHT)
+    for text, baseline in times:
+        heavy(22, text)
+        draw_right(text, WIDTH - MARGIN - 14, baseline)
 
 
 def draw_screen():
     display.set_pen(BACKGROUND)
     display.clear()
     del touch_targets[:]
-
-    draw_header()
 
     now = now_unix()
     featured, is_live = featured_fixture()
@@ -1335,36 +1801,15 @@ def draw_screen():
                 and f["status"] not in ABANDONED]
     if featured is not None:
         upcoming = [f for f in upcoming if f["id"] != featured["id"]]
-
-    if featured is not None:
-        draw_featured(featured, is_live, 58, 142)
-        list_top = 210
-        slots = 4
+        draw_score_ticket(featured, is_live)
+    elif upcoming:
+        draw_upcoming_ticket(upcoming.pop(0), now)
     else:
-        list_top = 70
-        slots = 5
+        draw_empty_ticket()
 
-    vector.set_font_size(14)
-    display.set_pen(MUTED)
-    vector.text("NEXT UP" if featured is not None else "NEXT 5 MATCHES",
-                MARGIN, list_top + 4)
-
-    rows = upcoming[:slots]
-    if not rows:
-        draw_empty(list_top + 40)
-    else:
-        row_top = list_top + 16
-        row_height = (HEIGHT - row_top - 12) // slots
-        for index, fixture in enumerate(rows):
-            emphasise = index == 0 and featured is None
-            draw_fixture_row(fixture, row_top + index * row_height, row_height, emphasise)
-
-        # A countdown on the next match, when nothing is being featured.
-        if featured is None and rows:
-            vector.set_font_size(14)
-            display.set_pen(ACCENT)
-            draw_right(format_duration(rows[0]["ts"] - now), WIDTH - MARGIN, list_top + 4)
-
+    draw_fixture_list(upcoming[:LIST_ROWS], LIST_TOP)
+    draw_header()
+    font(22)                             # leave the body face selected
     presto.update()
 
 
@@ -1393,26 +1838,34 @@ SCROLLBAR_MIN_THUMB = 30
 # Not worth a scrollbar, and not worth letting the view move.
 SCROLL_SLACK = 14
 
+DETAIL_TICKET_H = 156
+DETAIL_SEAM = 112                # the perforation above the status strip
+
 
 def draw_back_bar():
     """The bar along the top of a detail view, with its touch target."""
-    display.set_pen(PANEL)
+    display.set_pen(BACKGROUND)
     bar = Polygon()
     bar.rectangle(0, 0, WIDTH, DETAIL_TOP)
     vector.draw(bar)
 
-    vector.set_font_size(22)
-    display.set_pen(ACCENT)
+    font(22)
+    display.set_pen(INK_LIGHT)
     vector.text("<", MARGIN, 32)
-    vector.set_font_size(19)
-    display.set_pen(TEXT)
-    vector.text("Back", MARGIN + 18, 31)
+    vector.text("Back", MARGIN + 20, 32)
 
     local_now = now_unix() + tz_offset
     _, _, _, hour, minute, _ = civil_from_unix(local_now)
-    vector.set_font_size(17)
+    clock = format_time(hour, minute)
     display.set_pen(MUTED)
-    draw_right(format_time(hour, minute), WIDTH - MARGIN, 31)
+    draw_right(clock, WIDTH - MARGIN, 32)
+
+    status = status_text()
+    if status:                           # the header's failure line, compact
+        right = WIDTH - MARGIN - vector.measure_text(clock)[2] - 16
+        font(16)
+        display.set_pen(AMBER)
+        draw_right(fit_text("! " + status, right - MARGIN - 90), right, 31)
 
 
 def scroll_overflow(content_height):
@@ -1442,7 +1895,7 @@ def draw_scrollbar(content_height):
     travel = track_height - thumb_height
     offset = int(travel * detail_scroll / overflow) if overflow else 0
 
-    display.set_pen(PANEL_EDGE)
+    display.set_pen(MUTED)
     thumb = Polygon()
     thumb.rectangle(x, track_top + offset, SCROLLBAR_W, thumb_height, (2, 2, 2, 2))
     vector.draw(thumb)
@@ -1458,56 +1911,67 @@ def match_state(fixture):
 
 
 def draw_detail_header(fixture, y):
-    """Crests, names, and either the score or the kick off time."""
-    height = 132
-    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, height, 12, PANEL)
+    """The match ticket: crests, names, score or kick off, a status strip."""
+    height = DETAIL_TICKET_H
+    field, ink, soft, _track = ticket_palette(fixture.get("fav"))
+    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, height, 12, field)
+    draw_perforation_h(y + DETAIL_SEAM, MARGIN, WIDTH - MARGIN, notches=True)
 
     state_name = match_state(fixture)
-    home_x, away_x = MARGIN + 14, WIDTH - MARGIN - 14 - BADGE_SIZE
-    draw_badge(fixture["home_id"], fixture["home"], home_x, y + 16)
-    draw_badge(fixture["away_id"], fixture["away"], away_x, y + 16)
+    centre = WIDTH // 2
+    home_cx, away_cx = BODY_X + 22, WIDTH - BODY_X - 22
+    draw_crest_well(fixture["home_id"], fixture["home"], home_cx, y + 40)
+    draw_crest_well(fixture["away_id"], fixture["away"], away_cx, y + 40)
 
-    # Score in the middle, or a plain "v" before kick off.
-    if state_name == "upcoming":
-        vector.set_font_size(30)
-        display.set_pen(MUTED)
-        middle = "v"
-    else:
-        vector.set_font_size(40)
-        display.set_pen(TEXT)
-        middle = "{} - {}".format(
-            "-" if fixture["gh"] is None else fixture["gh"],
-            "-" if fixture["ga"] is None else fixture["ga"])
-    width = vector.measure_text(middle)[2]
-    vector.text(middle, int(WIDTH / 2 - width / 2), y + 48)
+    # Names under their crest, each kept to its own side of the score.
+    font(17)
+    display.set_pen(ink)
+    room = centre - BODY_X - 64
+    vector.text(fit_text(fixture["home"], room), BODY_X, y + 90)
+    draw_right(fit_text(fixture["away"], room), WIDTH - BODY_X, y + 90)
 
-    # Names under their crest, each kept on its own half.
-    vector.set_font_size(17)
-    display.set_pen(TEXT)
-    room = WIDTH // 2 - MARGIN - 24
-    vector.text(fit_text(fixture["home"], room), MARGIN + 14, y + 78)
-    away_text = fit_text(fixture["away"], room)
-    draw_right(away_text, WIDTH - MARGIN - 14, y + 78)
-
-    # Status line.
+    # The status strip below the perforation.
+    pen = soft
+    chip = None
     if state_name == "live":
-        elapsed = fixture.get("elapsed")
-        if fixture["status"] == "PAUSED":
-            label, pen = "HALF TIME", LIVE_RED
-        elif elapsed is not None:
-            label, pen = "{}'".format(elapsed), LIVE_RED
-        else:
-            label, pen = "LIVE", LIVE_RED
+        label, _big, _progress = live_badge(fixture)
+        if label == "LIVE" and fixture.get("elapsed") is not None:
+            label = "LIVE  {}'".format(fixture["elapsed"])
+        chip = LIVE_CHIP
+        age = live_age(fixture)
+        if age:
+            label, chip = "{} - {} MIN OLD".format(label, age), AMBER
     elif state_name == "played":
-        label, pen = "FULL TIME", MUTED
+        label = "FULL TIME"
     else:
-        date_text, time_text = fixture_when(fixture)
-        label, pen = "{}  {}".format(date_text, time_text), ACCENT
+        label = "{} - Kick off {}".format(fixture["league"],
+                                          format_duration(fixture["ts"] - now_unix()))
+    if chip is not None:
+        draw_chip(label, centre, y + DETAIL_SEAM + 30, chip,
+                  INK_DARK if chip == AMBER else INK_LIGHT)
+    else:
+        font(15)
+        display.set_pen(pen)
+        draw_centred(fit_text(label, WIDTH - 2 * BODY_X), centre, y + DETAIL_SEAM + 28)
 
-    vector.set_font_size(16)
-    display.set_pen(pen)
-    width = vector.measure_text(label)[2]
-    vector.text(label, int(WIDTH / 2 - width / 2), y + 108)
+    # Score in the middle, or the kick off time before it starts.
+    display.set_pen(ink)
+    if state_name == "upcoming":
+        date_text, time_text = fixture_when(fixture)
+        font(14)
+        display.set_pen(soft)
+        draw_centred(date_text.upper(), centre, y + 34)
+        big, unit = split_time(time_text)
+        display.set_pen(ink)
+        heavy(48, big + unit)
+        draw_centred((big + " " + unit).strip(), centre, y + 80)
+    else:
+        middle = "{}-{}".format("-" if fixture["gh"] is None else fixture["gh"],
+                                "-" if fixture["ga"] is None else fixture["ga"])
+        if state_name == "live" and live_age(fixture):
+            display.set_pen(soft)        # an old score, quietened like the stub's
+        heavy(68, middle)
+        draw_centred(middle, centre, y + 60)  # cap centred on the crests
 
     return height
 
@@ -1541,20 +2005,12 @@ def draw_goal_dots(count, y, on_left, colour):
         dot.circle(x, y, GOAL_DOT)
         vector.draw(dot)
     if count > 6:
-        vector.set_font_size(14)
+        font(14)
         display.set_pen(colour)
         extra = "+{}".format(count - 6)
         offset = 26 + 6 * (GOAL_DOT * 2 + 8)
         x = centre - offset if on_left else centre + offset
         vector.text(extra, int(x - 8), y + 5)
-
-
-def team_pen(team_id, fallback):
-    """A pen in the club's colour, falling back when no crest has arrived."""
-    colour = team_colour(team_id)
-    if colour is None:
-        return fallback
-    return display.create_pen(*colour)
 
 
 def draw_timeline(fixture, y):
@@ -1573,7 +2029,7 @@ def draw_timeline(fixture, y):
 
     def centred(text, at_y, pen, size):
         """Text on the line, with the line punched out behind it."""
-        vector.set_font_size(size)
+        font(size)
         width = vector.measure_text(text)[2]
         display.set_pen(BACKGROUND)
         block = Polygon()
@@ -1596,18 +2052,18 @@ def draw_timeline(fixture, y):
         rows.append(("label", "HALF TIME  {} - {}".format(
             fixture.get("gh_ht") if fixture.get("gh_ht") is not None else 0,
             fixture.get("ga_ht") if fixture.get("ga_ht") is not None else 0),
-            TEXT, TIMELINE_LABEL_H))
+            INK_LIGHT, TIMELINE_LABEL_H))
         if scored:
             rows.append(("goals", second, None, TIMELINE_GOALS_H))
 
     if state_name == "played":
         rows.append(("label", "FULL TIME  {} - {}".format(fixture.get("gh") or 0,
                                                           fixture.get("ga") or 0),
-                     TEXT, TIMELINE_LABEL_H))
+                     INK_LIGHT, TIMELINE_LABEL_H))
     else:
         elapsed = fixture.get("elapsed")
         rows.append(("label", "{}'".format(elapsed) if elapsed else "IN PLAY",
-                     LIVE_RED, TIMELINE_LABEL_H))
+                     INK_LIGHT, TIMELINE_LABEL_H))
 
     height = sum(row[3] for row in rows)
 
@@ -1667,45 +2123,47 @@ def draw_h2h(fixture, y):
     side = h2h_side(fixture)
     side_name = fixture["home"] if side == fixture["home_id"] else fixture["away"]
 
-    vector.set_font_size(14)
+    font(14)
     display.set_pen(MUTED)
-    vector.text("HEAD TO HEAD - {}".format(side_name.upper()), MARGIN, y + 12)
+    vector.text(fit_text("HEAD TO HEAD - {}".format(side_name.upper()),
+                         WIDTH - 2 * MARGIN - 70), MARGIN, y + 12)
 
-    if entry is None:
-        display.set_pen(MUTED)
-        vector.set_font_size(15)
-        vector.text("Loading...", MARGIN, y + 40)
-        return 56
-    if not entry:
-        display.set_pen(MUTED)
-        vector.set_font_size(15)
-        vector.text("No previous meetings", MARGIN, y + 40)
+    if not entry or entry == H2H_FAILED:
+        font(15)
+        if entry == H2H_FAILED:
+            display.set_pen(AMBER)
+            text = "Couldn't load head to head - retrying"
+        else:
+            display.set_pen(MUTED)
+            text = "Loading..." if entry is None else "No previous meetings"
+        vector.text(fit_text(text, WIDTH - 2 * MARGIN), MARGIN, y + 40)
         return 56
 
     draw_right("last {}".format(len(entry)), WIDTH - MARGIN, y + 12)
 
     won, drawn, lost = h2h_record(fixture, entry)
-    y += 28
-    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, 58, 10, PANEL)
+    y += 26
+    rounded_rect(MARGIN, y, WIDTH - 2 * MARGIN, 70, 12, PANEL)
     third = (WIDTH - 2 * MARGIN) // 3
-    for index, (value, label, pen) in enumerate(
-            ((won, "won", ACCENT), (drawn, "drawn", MUTED), (lost, "lost", LIVE_RED))):
-        cx = MARGIN + third * index + third // 2
-        vector.set_font_size(26)
-        display.set_pen(pen)
-        width = vector.measure_text(str(value))[2]
-        vector.text(str(value), int(cx - width / 2), y + 30)
-        vector.set_font_size(13)
-        display.set_pen(MUTED)
-        width = vector.measure_text(label)[2]
-        vector.text(label, int(cx - width / 2), y + 48)
-    y += 70
+    cells = ((won, "won"), (drawn, "drawn"), (lost, "lost"))
+    font(15)
+    display.set_pen(MUTED)
+    for index, (_value, label) in enumerate(cells):
+        draw_centred(label, MARGIN + third * index + third // 2, y + 58)
+    display.set_pen(PANEL_EDGE)
+    for index in (1, 2):
+        display.rectangle(MARGIN + third * index, y + 14, 1, 42)
+    display.set_pen(INK_LIGHT)
+    for index, (value, _label) in enumerate(cells):
+        heavy(34, str(value))
+        draw_centred(str(value), MARGIN + third * index + third // 2, y + 38)
+    y += 96
 
-    vector.set_font_size(15)
+    font(15)
     for meeting in entry[:6]:
         display.set_pen(MUTED)
         vector.text(meeting["when"], MARGIN, y)
-        display.set_pen(TEXT)
+        display.set_pen(INK_LIGHT)
         line = "{} {}-{} {}".format(meeting["home"], meeting["gh"],
                                     meeting["ga"], meeting["away"])
         draw_right(fit_text(line, WIDTH - 2 * MARGIN - 110), WIDTH - MARGIN, y)
@@ -1727,7 +2185,7 @@ def draw_detail_footer(fixture, y):
     if fixture.get("referee"):
         lines.append("Referee: {}".format(fixture["referee"]))
 
-    vector.set_font_size(14)
+    font(14)
     display.set_pen(MUTED)
     for line in lines:
         vector.text(fit_text(line, WIDTH - 2 * MARGIN), MARGIN, y + 12)
@@ -1738,6 +2196,11 @@ def draw_detail_footer(fixture, y):
 def draw_detail():
     """The whole detail screen, honouring the scroll offset."""
     fixture = detail_fixture
+    if fixture is not None:
+        # Draw the latest copy, not the snapshot from when it was opened.
+        fixture_id = fixture["id"]
+        fixture = state["results"].get(str(fixture_id)) or next(
+            (f for f in all_known_fixtures() if f["id"] == fixture_id), fixture)
     display.set_pen(BACKGROUND)
     display.clear()
 
@@ -1746,8 +2209,8 @@ def draw_detail():
         presto.update()
         return 0
 
-    y = DETAIL_TOP + 10 - detail_scroll
-    y += draw_detail_header(fixture, y) + 16
+    y = DETAIL_TOP + 8 - detail_scroll
+    y += draw_detail_header(fixture, y) + 18
 
     if match_state(fixture) == "upcoming":
         y += draw_detail_footer(fixture, y) + 6
@@ -1769,8 +2232,8 @@ def draw_detail():
 def show_message(text):
     display.set_pen(BACKGROUND)
     display.clear()
-    vector.set_font_size(22)
-    display.set_pen(TEXT)
+    font(22)
+    display.set_pen(INK_LIGHT)
     vector.text(text, MARGIN, HEIGHT // 2, max_width=WIDTH - 2 * MARGIN)
     presto.update()
 
@@ -1779,24 +2242,35 @@ def show_message(text):
 
 show_message("Connecting...")
 
-try:
-    presto.connect()
-except (ValueError, ImportError, RuntimeError) as e:
-    while True:
-        show_message("WiFi failed:\n{}".format(e))
-        time.sleep(5)
+# Keep trying: a router that is still booting after a power cut comes back.
+while True:
+    try:
+        presto.connect()
+        break
+    except (ValueError, ImportError, RuntimeError, OSError) as e:
+        log("WiFi failed:", e)
+        if isinstance(e, (ValueError, ImportError)):
+            show_message("No WiFi - check secrets.py.\nRetrying...")
+        else:
+            show_message("No WiFi - retrying...")
+        time.sleep(10)
 
 show_message("Getting the time...")
-for _attempt in range(5):
+while True:
     try:
         ntptime.settime()
         break
-    except OSError:
-        time.sleep(2)
-else:
-    while True:
-        show_message("Could not get the time.\nCheck secrets.py and try again.")
+    except OSError as e:
+        log("NTP failed:", e)
+        show_message("Could not get the time.\nRetrying...")
         time.sleep(5)
+
+import network  # noqa: E402 - only needed once the board is online
+wlan = network.WLAN(network.STA_IF)
+try:
+    from secrets import WIFI_PASSWORD, WIFI_SSID
+except ImportError:
+    WIFI_SSID = None
 
 show_message("Loading fixtures...")
 refresh_schedule(force=True)
@@ -1809,26 +2283,55 @@ gc.collect()
 # the countdown - so there is no reason to redraw more often than that, or when
 # something actually changes.
 last_minute = None
+retry_at = 0             # after a loop error, hold off the work until then
+next_wifi_check = 0
+next_ntp_sync = now_unix() + 24 * 60 * 60
 
 while True:
     try:
-        refresh_schedule()
-        poll_live()
+        now = now_unix()
 
-        # One badge per pass, so the first run fills in gradually instead of
-        # blocking on a season's worth of opponents.
-        if badges.process_one():
-            dirty = True
+        # A dropped connection is not rejoined by itself. wlan.connect returns
+        # at once, so the screen and LEDs keep going while it rejoins.
+        if now >= next_wifi_check:
+            next_wifi_check = now + 60
+            if WIFI_SSID and not wlan.isconnected():
+                log("WiFi down, reconnecting")
+                wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+
+        # The RTC drifts; resync daily, and hourly while that fails.
+        if now >= next_ntp_sync and wlan.isconnected():
+            try:
+                ntptime.settime()
+                next_ntp_sync = now_unix() + 24 * 60 * 60
+            except OSError as e:
+                log("NTP resync failed:", e)
+                next_ntp_sync = now + 60 * 60
+
+        # Touch is polled before each step that can block, and the step is
+        # skipped while someone is touching, so taps and scrolls stay fluid.
+        if now >= retry_at and touch_idle():
+            refresh_schedule()
+        if now >= retry_at and touch_idle():
+            poll_live()
+
+        # One badge per pass, so the first run fills in gradually instead
+        # of blocking on a season's worth of opponents.
+        if now >= retry_at and touch_idle():
+            if badges.pending:
+                if badges.process_one():
+                    dirty = True
+            elif hero_badges.process_one():
+                dirty = True
 
         handle_touch()
-        poll_h2h()
 
         # Drop back to the dashboard if a detail view is left untouched.
         if view == "detail" and now_unix() - detail_opened_at > DETAIL_TIMEOUT_S:
             close_detail()
 
         minute = int((now_unix() + tz_offset) // 60)
-        if dirty or minute != last_minute:
+        if now >= retry_at and (dirty or minute != last_minute):
             last_minute = minute
             dirty = False
             if view == "detail":
@@ -1837,16 +2340,26 @@ while True:
                 draw_screen()
             gc.collect()
 
+        # After the draw, so a tapped card shows before its head to head
+        # request blocks the loop; the result sets dirty for the next pass.
+        if now >= retry_at:
+            poll_h2h()
+
         # Stepped far more often than the screen so the fades look smooth;
         # it rate-limits itself internally.
         update_leds()
 
+        # A full pass ran clean, so a loop error is no longer current.
+        if now >= retry_at and failures.pop("loop", None):
+            dirty = True
+
     except (ApiError, OSError, ValueError, KeyError) as e:
-        # Never let a transient failure stop the clock.
-        status_message = str(e)
+        # Never let a transient failure stop the clock. Back off the work
+        # without sleeping, so touch and the LEDs stay responsive.
+        failures["loop"] = human_error(e)
         dirty = True
+        retry_at = now_unix() + 5
         log("Loop error:", e)
-        time.sleep(5)
 
     # Short enough for the LED fades, and everything else in the loop is a
     # cheap "is it time yet?" check.

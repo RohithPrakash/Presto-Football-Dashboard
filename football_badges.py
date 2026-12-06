@@ -24,8 +24,25 @@ costs nothing.
 
 import gc
 import io
+from array import array
 
 import requests
+
+try:
+    import micropython
+except ImportError:
+    # Desktop tests: run the same kernels as plain Python. On the board the
+    # compiler reads @micropython.viper itself; it is not a runtime attribute.
+    class micropython:
+        @staticmethod
+        def viper(f):
+            return f
+
+    def ptr8(buf):
+        return buf
+
+    def ptr32(buf):
+        return buf
 
 # PNG colour types.
 _GREY = 0
@@ -90,37 +107,136 @@ def _read_exact(stream, count):
     return chunks
 
 
-def _paeth(a, b, c):
-    p = a + b - c
-    pa = p - a if p > a else a - p
-    pb = p - b if p > b else b - p
-    pc = p - c if p > c else c - p
-    if pa <= pb and pa <= pc:
-        return a
-    return b if pb <= pc else c
+@micropython.viper
+def _unfilter_kernel(line, prev, bpp: int, ftype: int):
+    l = ptr8(line)
+    p = ptr8(prev)
+    n = int(len(line))
+    if ftype == 1:
+        for i in range(bpp, n):
+            l[i] = (l[i] + l[i - bpp]) & 0xFF
+    elif ftype == 2:
+        for i in range(n):
+            l[i] = (l[i] + p[i]) & 0xFF
+    elif ftype == 3:
+        for i in range(n):
+            left = 0
+            if i >= bpp:
+                left = l[i - bpp]
+            l[i] = (l[i] + ((left + p[i]) >> 1)) & 0xFF
+    elif ftype == 4:
+        for i in range(n):
+            a = 0
+            c = 0
+            if i >= bpp:
+                a = l[i - bpp]
+                c = p[i - bpp]
+            b = p[i]
+            pp = a + b - c
+            pa = pp - a
+            if pa < 0:
+                pa = 0 - pa
+            pb = pp - b
+            if pb < 0:
+                pb = 0 - pb
+            pc = pp - c
+            if pc < 0:
+                pc = 0 - pc
+            if pa <= pb and pa <= pc:
+                l[i] = (l[i] + a) & 0xFF
+            elif pb <= pc:
+                l[i] = (l[i] + b) & 0xFF
+            else:
+                l[i] = (l[i] + c) & 0xFF
 
 
 def _unfilter(line, prev, bpp, ftype):
     """Reverse a PNG scanline filter, in place."""
-    if ftype == 0:
-        return
-    if ftype == 1:
-        for i in range(bpp, len(line)):
-            line[i] = (line[i] + line[i - bpp]) & 0xFF
-    elif ftype == 2:
-        for i in range(len(line)):
-            line[i] = (line[i] + prev[i]) & 0xFF
-    elif ftype == 3:
-        for i in range(len(line)):
-            left = line[i - bpp] if i >= bpp else 0
-            line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
-    elif ftype == 4:
-        for i in range(len(line)):
-            left = line[i - bpp] if i >= bpp else 0
-            upleft = prev[i - bpp] if i >= bpp else 0
-            line[i] = (line[i] + _paeth(left, prev[i], upleft)) & 0xFF
-    else:
+    if ftype > 4:
         raise ValueError("bad PNG filter {}".format(ftype))
+    _unfilter_kernel(line, prev, bpp, ftype)
+
+
+@micropython.viper
+def _expand_row(line, rgba, table, params) -> int:
+    """One scanline to RGBA8. Returns 1 on an out-of-range palette index.
+
+    params: [colour type, bytes per channel, width, palette entries].
+    Viper takes at most four arguments, hence the packed params.
+    """
+    src = ptr8(line)
+    out = ptr8(rgba)
+    pal = ptr8(table)
+    prm = ptr32(params)
+    ctype = int(prm[0])
+    bpc = int(prm[1])
+    width = int(prm[2])
+    entries = int(prm[3])
+    if ctype == 3:
+        for x in range(width):
+            idx = int(src[x])
+            if idx >= entries:
+                return 1
+            o = x * 4
+            q = idx * 4
+            out[o] = pal[q]
+            out[o + 1] = pal[q + 1]
+            out[o + 2] = pal[q + 2]
+            out[o + 3] = pal[q + 3]
+        return 0
+    channels = 1
+    if ctype == 6:
+        channels = 4
+    elif ctype == 2:
+        channels = 3
+    elif ctype == 4:
+        channels = 2
+    sample = channels * bpc
+    for x in range(width):
+        i = x * sample
+        o = x * 4
+        if ctype == 6 or ctype == 2:
+            out[o] = src[i]
+            out[o + 1] = src[i + bpc]
+            out[o + 2] = src[i + 2 * bpc]
+            if ctype == 6:
+                out[o + 3] = src[i + 3 * bpc]
+            else:
+                out[o + 3] = 255
+        else:
+            g = src[i]
+            out[o] = g
+            out[o + 1] = g
+            out[o + 2] = g
+            if ctype == 4:
+                out[o + 3] = src[i + bpc]
+            else:
+                out[o + 3] = 255
+    return 0
+
+
+@micropython.viper
+def _accumulate_row(rgba, acc, params):
+    """Add one RGBA8 scanline into the box filter cells.
+
+    acc holds five ints per cell: premultiplied r, g, b, alpha, pixel count.
+    params: [width, output width, first cell of this output row].
+    """
+    src = ptr8(rgba)
+    cells = ptr32(acc)
+    prm = ptr32(params)
+    width = int(prm[0])
+    out_w = int(prm[1])
+    base = int(prm[2])
+    for x in range(width):
+        o = x * 4
+        a = int(src[o + 3])
+        c = (base + (x * out_w) // width) * 5
+        cells[c] = int(cells[c]) + int(src[o]) * a
+        cells[c + 1] = int(cells[c + 1]) + int(src[o + 1]) * a
+        cells[c + 2] = int(cells[c + 2]) + int(src[o + 2]) * a
+        cells[c + 3] = int(cells[c + 3]) + a
+        cells[c + 4] = int(cells[c + 4]) + 1
 
 
 def _read_chunks(data):
@@ -249,14 +365,22 @@ def decode_scaled(data, box, background, palette_size=3):
     out_w = max(1, min(box, int(width * scale + 0.5)))
     out_h = max(1, min(box, int(height * scale + 0.5)))
 
-    # Box filter accumulators, in premultiplied form, plus how many source
-    # pixels landed in each cell (the integer mapping does not divide evenly).
+    # Box filter accumulators, five per cell (see _accumulate_row), plus how
+    # many source pixels landed in each cell (the mapping does not divide evenly).
     cells = out_w * out_h
-    acc_r = [0] * cells
-    acc_g = [0] * cells
-    acc_b = [0] * cells
-    acc_a = [0] * cells
-    acc_n = [0] * cells
+    acc = array("i", [0] * (cells * 5))
+
+    # Palette as RGBA, so the kernel never has to look at PLTE/tRNS itself.
+    table = bytearray(4)
+    entries = 0
+    if colour_type == _PALETTE:
+        entries = len(palette) // 3
+        table = bytearray(entries * 4)
+        for idx in range(entries):
+            table[idx * 4:idx * 4 + 3] = palette[idx * 3:idx * 3 + 3]
+            table[idx * 4 + 3] = trns[idx] if trns is not None and idx < len(trns) else 255
+    expand = array("i", (colour_type, bpc, width, entries))
+    accumulate = array("i", (width, out_w, 0))
 
     # Colour histogram for the LEDs, gathered from the opaque source pixels
     # as we go: a crest is decoded once, so this costs nothing extra beyond
@@ -268,6 +392,7 @@ def decode_scaled(data, box, background, palette_size=3):
     stream = _inflate_stream(bytes(idat))
     prev = bytearray(stride)
     line = bytearray(stride)
+    rgba = bytearray(width * 4)
 
     for y in range(height):
         ftype = _read_exact(stream, 1)
@@ -278,55 +403,34 @@ def decode_scaled(data, box, background, palette_size=3):
             raise ValueError("PNG scanline short")
         line[:] = chunk
         _unfilter(line, prev, sample, ftype[0])
+        if _expand_row(line, rgba, table, expand):
+            raise ValueError("palette index out of range")
 
-        row = (y * out_h) // height
-        base = row * out_w
+        accumulate[2] = ((y * out_h) // height) * out_w
+        _accumulate_row(rgba, acc, accumulate)
 
-        for x in range(width):
-            i = x * sample
-            if colour_type == _RGBA:
-                r, g, b, a = line[i], line[i + bpc], line[i + 2 * bpc], line[i + 3 * bpc]
-            elif colour_type == _RGB:
-                r, g, b, a = line[i], line[i + bpc], line[i + 2 * bpc], 255
-            elif colour_type == _PALETTE:
-                idx = line[i]
-                p = idx * 3
-                if p + 2 >= len(palette):
-                    raise ValueError("palette index out of range")
-                r, g, b = palette[p], palette[p + 1], palette[p + 2]
-                a = trns[idx] if trns is not None and idx < len(trns) else 255
-            elif colour_type == _GREY:
-                r = g = b = line[i]
-                a = 255
-            else:                                   # grey + alpha
-                r = g = b = line[i]
-                a = line[i + bpc]
-
-            cell = base + (x * out_w) // width
-            acc_r[cell] += r * a
-            acc_g[cell] += g * a
-            acc_b[cell] += b * a
-            acc_a[cell] += a
-            acc_n[cell] += 1
-
-            # Only solid pixels say anything about the club's colours.
-            if a > 200 and (x % sample_step) == 0 and (y % sample_step) == 0:
-                key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
-                bucket = buckets.get(key)
-                if bucket is None:
-                    buckets[key] = [1, r, g, b]
-                else:
-                    bucket[0] += 1
-                    bucket[1] += r
-                    bucket[2] += g
-                    bucket[3] += b
+        # Only solid pixels say anything about the club's colours.
+        if y % sample_step == 0:
+            for o in range(0, width * 4, sample_step * 4):
+                if rgba[o + 3] > 200:
+                    r, g, b = rgba[o], rgba[o + 1], rgba[o + 2]
+                    key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                    bucket = buckets.get(key)
+                    if bucket is None:
+                        buckets[key] = [1, r, g, b]
+                    else:
+                        bucket[0] += 1
+                        bucket[1] += r
+                        bucket[2] += g
+                        bucket[3] += b
 
         prev, line = line, prev
 
     bg_r, bg_g, bg_b = background
     out = bytearray(cells * 3)
     for cell in range(cells):
-        alpha = acc_a[cell]
+        c = cell * 5
+        alpha = acc[c + 3]
         o = cell * 3
         if alpha == 0:
             out[o] = bg_r
@@ -335,10 +439,10 @@ def decode_scaled(data, box, background, palette_size=3):
             continue
         # Un-premultiply to get the cell's colour, then blend it over the
         # background by its average coverage.
-        r = acc_r[cell] // alpha
-        g = acc_g[cell] // alpha
-        b = acc_b[cell] // alpha
-        cover = alpha / float(acc_n[cell] * 255)
+        r = acc[c] // alpha
+        g = acc[c + 1] // alpha
+        b = acc[c + 2] // alpha
+        cover = alpha / float(acc[c + 4] * 255)
         out[o] = int(r * cover + bg_r * (1.0 - cover) + 0.5)
         out[o + 1] = int(g * cover + bg_g * (1.0 - cover) + 0.5)
         out[o + 2] = int(b * cover + bg_b * (1.0 - cover) + 0.5)
@@ -456,7 +560,7 @@ class BadgeCache:
 
         response = None
         try:
-            response = requests.get(url)
+            response = requests.get(url, timeout=15)
             if response.status_code != 200:
                 raise ValueError("HTTP {}".format(response.status_code))
             data = response.content

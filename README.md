@@ -6,9 +6,9 @@ switches to a live score at kick off, and holds the final score for 24 hours
 afterwards.
 
 <p align="center">
-  <img src="docs/upcoming.svg" width="32%" alt="Five upcoming fixtures with crests, dates and kick off times">
-  <img src="docs/live.svg" width="32%" alt="A live match showing the score and elapsed minute, with the next four fixtures below">
-  <img src="docs/finished.svg" width="32%" alt="A finished match showing the final score, held for 24 hours">
+  <img src="docs/upcoming.svg" width="32%" alt="The next match as a ticket with a big kick off time and the opponent's crest, with the following four fixtures below">
+  <img src="docs/live.svg" width="32%" alt="A live match ticket showing the score and elapsed minute, with the next fixtures below">
+  <img src="docs/finished.svg" width="32%" alt="A finished match ticket showing the final score, held for 24 hours">
 </p>
 
 Left to right: upcoming fixtures, a match in progress, and a final score being
@@ -81,8 +81,9 @@ uv sync        # creates .venv with mpremote, pillow and ruff
 back to a plain `python3 -m mpremote` otherwise (`pip install mpremote`).
 
 Or copy the files yourself with Thonny: `main.py`, `football_scores.py`,
-`football_badges.py`, `secrets.py` and `Roboto-Medium.af`, all to the root of
-the board.
+`football_badges.py`, `secrets.py`, `Roboto-Medium.af` and
+`BarlowCondensed-ExtraBold.af`,
+all to the root of the board.
 
 The dashboard starts on boot. The first run spends about half a minute
 fetching crests - until each one arrives the team's initials are drawn in its
@@ -248,9 +249,10 @@ Python, box-filters it down, flattens it over the panel colour and re-encodes
 a small PNG held in memory. `pngdec.open_RAM()` then draws it. Conversion
 takes a few seconds per crest, once.
 
-**The bundled font is ASCII only.** `Roboto-Medium.af` carries the 95
+**The bundled fonts are ASCII only.** `Roboto-Medium.af` carries the 95
 printable ASCII glyphs and nothing else, so accented club names would draw
-with gaps. Names are folded to ASCII before drawing: `Série` → `Serie`,
+with gaps; `BarlowCondensed-ExtraBold.af`, the heavy face for times, scores
+and short capitals, carries only digits, capitals and `:-'+.`. Names are folded to ASCII before drawing: `Série` → `Serie`,
 `Beşiktaş` → `Besiktas`.
 
 `main.py` also waits eight seconds before starting the dashboard. Once the app
@@ -320,7 +322,8 @@ football_scores.py    the dashboard: API client, pacing, layout, main loop
 football_badges.py    PNG decode / downscale / re-encode, in-memory crest cache
 main.py               boot wrapper: grace window, crash log
 secrets.example.py    template for your settings
-Roboto-Medium.af      the font, from Pimoroni's Presto examples
+Roboto-Medium.af      the text font, from Pimoroni's Presto examples
+BarlowCondensed-ExtraBold.af  the numerals font (tools/af2.py, OFL)
 
 deploy.sh             copy everything to the board and restart it
 run_tests.py          run the whole desktop suite
@@ -334,6 +337,9 @@ MIT - see [LICENSE](LICENSE).
 
 `Roboto-Medium.af` comes from [Pimoroni's Presto examples](https://github.com/pimoroni/presto)
 (MIT); Roboto itself is Apache 2.0. See [docs/FONT-LICENSE.txt](docs/FONT-LICENSE.txt).
+`BarlowCondensed-ExtraBold.af` is converted from [Barlow](https://github.com/jpt/barlow)
+by `tools/af2.py`; Barlow is under the SIL Open Font License 1.1, see
+[LICENSE-Barlow.txt](LICENSE-Barlow.txt).
 
 Match data from [football-data.org](https://www.football-data.org/). Crests are
 served by football-data.org and remain the property of their respective clubs.

@@ -12,3 +12,7 @@ tests/badges/
 # Preview output from tests/preview.py
 tests/layout.html
 layout.html
+
+# Design notes for AI tooling (Impeccable), kept local
+PRODUCT.md
+DESIGN.md

@@ -61,9 +61,9 @@ for src in ("Atl\u00e9tico", "\u65e5\u672c", "", "Be\u015fikta\u015f"):
 # --- formatting --------------------------------------------------------------
 check("format_time 24h", fs.format_time(15, 5), "15:05")
 fs.USE_24_HOUR = False
-check("format_time 12h pm", fs.format_time(15, 5), "3:05pm")
-check("format_time midnight", fs.format_time(0, 5), "12:05am")
-check("format_time noon", fs.format_time(12, 0), "12:00pm")
+check("format_time 12h pm", fs.format_time(15, 5), "3:05 PM")
+check("format_time midnight", fs.format_time(0, 5), "12:05 AM")
+check("format_time noon", fs.format_time(12, 0), "12:00 PM")
 fs.USE_24_HOUR = True
 
 check("duration mins", fs.format_duration(45 * 60), "in 45m")

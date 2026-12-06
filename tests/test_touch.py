@@ -142,11 +142,22 @@ def to_dashboard():
 
 # a tap on a card opens it
 to_dashboard()
+check("nothing opened since boot: the header offers the tap", fs.detail_seen, False)
 press(200, 130)
 release()
 check("tap opens the detail view", fs.view, "detail")
+check("once a match is opened the tap hint goes", fs.detail_seen, True)
 check("opens the card that was tapped", fs.detail_fixture, target)
 check("queues its head to head", fs.h2h_wanted, target["id"])
+fs.detail_h2h[target["id"]] = []
+fs.close_detail()
+fs.detail_h2h[-1] = []                   # an older match's meetings
+fs.open_detail(target)
+check("reopening uses the cache", fs.h2h_wanted, None)
+fs.close_detail()
+fs.detail_h2h.pop(target["id"])
+fs.open_detail(target)
+check("a new match drops older head to heads", -1 in fs.detail_h2h, False)
 
 # a tap on the back bar closes it
 press(40, 20)
@@ -273,8 +284,30 @@ fs.api_get = boom
 fs.h2h_wanted = 601
 fs.state["recent_calls"] = []
 fs.poll_h2h()
-check("a failed lookup is remembered as empty", fs.detail_h2h.get(601), [])
-check("and is not retried", fs.h2h_wanted, None)
+check("a failed lookup is marked failed, not empty", fs.detail_h2h.get(601), fs.H2H_FAILED)
+check("and queued to retry", fs.h2h_wanted, 601)
+fs.api_get = lambda endpoint, params=None: sample
+fs.poll_h2h()
+check("not retried straight away", fs.detail_h2h.get(601), fs.H2H_FAILED)
+clock["t"] += fs.H2H_RETRY_S
+fs.poll_h2h()
+check("retried after the wait", (fs.detail_h2h.get(601), fs.h2h_wanted), (parsed, None))
+
+# the detail card tells a failed lookup from a genuine empty one
+said = []
+fs.vector.text = lambda t, *a, **k: said.append(t)
+h2h_fixture = dict(target, id=601)
+for entry in (fs.H2H_FAILED, []):
+    fs.detail_h2h[601] = entry
+    fs.draw_h2h(h2h_fixture, 0)
+check("failure says so", "Couldn't load head to head - retrying" in said, True)
+check("empty says no meetings", "No previous meetings" in said, True)
+fs.close_detail()
+fs.detail_h2h.clear()
+fs.detail_h2h[601] = fs.H2H_FAILED
+fs.open_detail(h2h_fixture)
+check("reopening a failed one retries it", fs.h2h_wanted, 601)
+fs.close_detail()
 
 # it defers when the rate limit is close
 fs.api_get = lambda endpoint, params=None: sample
@@ -287,6 +320,91 @@ check("stays queued for later", fs.h2h_wanted, 602)
 fs.state["recent_calls"] = []
 fs.poll_h2h()
 check("fetched once there is room", 602 in fs.detail_h2h, True)
+
+# --- blocking work waits while someone is touching ----------------------------
+to_dashboard()
+fs.touch_targets.clear()
+fs.presto.touch_a = (240, 400, True)
+check("blocking work holds off mid-touch", fs.touch_idle(), False)
+fs.presto.touch_a = (240, 400, False)
+check("and just after a touch", fs.touch_idle(), False)
+clock["t"] += fs.TOUCH_QUIET_S
+check("and resumes once touch goes quiet", fs.touch_idle(), True)
+
+# --- a stale live score is quietened, its progress bar hidden -----------------
+pens, bars = [], []
+fs.ticket_palette = lambda team_id: ("field", "ink", "soft", "track")
+fs.display.set_pen = pens.append
+fs.rounded_rect = lambda x, y, w, h, r, pen: bars.append(pen)
+fs.draw_crest_well = lambda *a, **k: None
+playing = dict(target, status="IN_PLAY", elapsed=60, gh=1, ga=0, seen=clock["t"])
+fs.draw_score_ticket(playing, True)
+check("fresh score in full ink", ("ink" in pens, "track" in bars), (True, True))
+pens.clear(), bars.clear()
+playing["seen"] = clock["t"] - 20 * 60
+fs.draw_score_ticket(playing, True)
+check("stale score in soft ink, no bar", ("ink" in pens, "track" in bars), (False, False))
+pens.clear()
+fs.draw_detail_header(playing, 0)
+check("stale detail score in soft ink", pens[-1], "soft")
+
+# --- the back bar shows an active failure -------------------------------------
+said.clear()
+fs.failures.clear()
+fs.draw_back_bar()
+check("no failure, no warning", any(t.startswith("!") for t in said), False)
+fs.failures["live"] = fs.OFFLINE
+fs.draw_back_bar()
+check("failure shown in the back bar", any(t.startswith("! ") for t in said), True)
+
+# --- a loop error clears once a full pass runs clean --------------------------
+fs.failures.clear()
+fs.next_schedule_fetch = fs.next_live_poll = clock["t"] + 10 ** 6
+fs.last_touch_at = 0
+fs.presto.touch_a = (0, 0, False)
+fs.view = "dashboard"
+fs.WIFI_SSID, fs.WIFI_PASSWORD = "net", "pw"
+
+
+class FlakyWlan:
+    calls = 0
+
+    def isconnected(self):
+        FlakyWlan.calls += 1
+        if FlakyWlan.calls == 1:
+            raise OSError(5)
+        return True
+
+    def connect(self, *a): pass
+
+
+class Stop(Exception):
+    pass
+
+
+seen_loop = []
+
+
+class Clock:
+    monotonic = staticmethod(__import__("time").monotonic)
+
+    def sleep(self, _s):
+        seen_loop.append("loop" in fs.failures)
+        if len(seen_loop) == 2:
+            clock["t"] += 6              # past the 5 s hold-off
+        if len(seen_loop) == 3:
+            raise Stop
+
+
+fs.wlan = FlakyWlan()
+fs.time = Clock()
+loop_src = open(harness.SRC).read().split("# --- Main loop")[1].split("\n", 1)[1]
+try:
+    exec(compile(loop_src, harness.SRC, "exec"), fs.__dict__)
+except Stop:
+    pass
+check("loop error shown, held during the back-off, then cleared",
+      seen_loop, [True, True, False])
 
 print()
 if fails:

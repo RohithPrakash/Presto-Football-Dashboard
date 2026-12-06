@@ -8,26 +8,56 @@ import types
 
 SRC = os.path.join(REPO, "football_scores.py")
 
+import struct
+
 ops = []          # drawing operations, in order
-cur = {"pen": (0, 0, 0), "size": 24}
-
-# Rough Roboto Medium advance widths, as a fraction of the font size.
-NARROW = set("iljtIf.,:;'!|()[] ")
-WIDE = set("mMwWO@")
+cur = {"pen": (0, 0, 0), "size": 24, "font": "Roboto-Medium.af"}
 
 
-def text_width(s, size):
-    total = 0.0
-    for ch in s:
-        if ch in NARROW:
-            total += 0.30
-        elif ch in WIDE:
-            total += 0.82
-        elif ch.isupper() or ch.isdigit():
-            total += 0.60
-        else:
-            total += 0.53
-    return total * size
+def load_af(name):
+    """Glyph advances and outlines from the .af files the board loads.
+
+    Layout per tools/af2.py: header, 8-byte glyph entries, contour point
+    counts, then s8 points. Alright Fonts draws a glyph unit at size/128 px.
+    """
+    data = open(os.path.join(REPO, name), "rb").read()
+    _flags, count, _contours, _points = struct.unpack(">HHHH", data[4:12])
+    entries, off = [], 12
+    for _ in range(count):
+        cp, _x, _y, _w, _h, adv, n = struct.unpack(">HbbBBBB", data[off:off + 8])
+        entries.append((cp, adv, n))
+        off += 8
+    counts = []
+    for cp, adv, n in entries:
+        counts.append([struct.unpack(">H", data[off + 2 * i:off + 2 * i + 2])[0]
+                       for i in range(n)])
+        off += 2 * n
+    glyphs = {}
+    for (cp, adv, n), cs in zip(entries, counts):
+        contours = []
+        for c in cs:
+            pts = struct.unpack(">%db" % (2 * c), data[off:off + 2 * c])
+            contours.append(list(zip(pts[0::2], pts[1::2])))
+            off += 2 * c
+        glyphs[chr(cp)] = (adv, contours)
+    return glyphs
+
+
+FONTS = {name: load_af(name) for name in ("Roboto-Medium.af", "BarlowCondensed-ExtraBold.af")}
+
+# Measured from the real advances, with 8% to spare for hinting and rounding
+# on the board, so a layout that passes here has a little room there.
+WIDTH_MARGIN = 1.08
+
+
+def exact_width(s, size, font="Roboto-Medium.af"):
+    glyphs = FONTS[font]
+    return sum(glyphs.get(ch, glyphs["?"] if "?" in glyphs else (0, []))[0]
+               for ch in s) * size / 128.0
+
+
+def text_width(s, size, font="Roboto-Medium.af"):
+    return exact_width(s, size, font) * WIDTH_MARGIN
 
 
 class Poly:
@@ -45,7 +75,9 @@ class Vec:
     def __init__(self, *a, **k): pass
     def set_antialiasing(self, *a): pass
     def set_transform(self, *a): pass
-    def set_font(self, name, size): cur["size"] = size
+    def set_font(self, name, size):
+        cur["size"] = size
+        cur["font"] = name
     def set_font_size(self, size): cur["size"] = size
     def set_font_letter_spacing(self, *a): pass
     def set_font_word_spacing(self, *a): pass
@@ -53,10 +85,12 @@ class Vec:
     def set_font_align(self, *a): pass
 
     def measure_text(self, t, x=0, y=0, angle=None):
-        return (0, 0, text_width(t, cur["size"]), cur["size"])
+        return (0, 0, exact_width(t, cur["size"], cur["font"]), cur["size"])
 
     def text(self, t, x, y, angle=None, max_width=0, max_height=0):
-        ops.append(("text", t, x, y, cur["size"], cur["pen"]))
+        missing = [ch for ch in t if ch not in FONTS[cur["font"]]]
+        assert not missing, "%s has no glyph for %r in %r" % (cur["font"], missing, t)
+        ops.append(("text", t, x, y, cur["size"], cur["pen"], cur["font"]))
 
     def draw(self, poly):
         ops.append(("shape", poly.shape, cur["pen"]))
@@ -123,7 +157,7 @@ class BadgeCache:
     def buffer(self, team_id):
         if team_id not in _have:
             return None
-        return bytearray(("id:%d" % team_id).ljust(24).encode())
+        return bytearray(("id:%d:%d" % (team_id, self.size)).ljust(24).encode())
 
     def size_of(self, team_id):
         if team_id not in self.dims:
@@ -172,20 +206,21 @@ fs.state["limit"], fs.state["used"] = 100, 13
 TEAMS = {"Man City": 65, "Arsenal": 57, "Chelsea": 61, "Liverpool": 64,
          "Man United": 66, "Newcastle": 67, "Tottenham": 73,
          "Dortmund": 4, "Bayern": 5, "Real Madrid": 86, "Inter": 108,
-         "PSG": 524}
+         "PSG": 524, "Gladbach": 18, "Juventus": 109}
 FAV = TEAMS["Man City"]
 
 
-def fx(fid, days, hour, home, away, league, status="TIMED", gh=None, ga=None, elapsed=None):
+def fx(fid, days, hour, home, away, league, status="TIMED", gh=None, ga=None, elapsed=None,
+       fav=None, minute=0):
     ts = NOW + days * 86400
-    ts = ts - (ts % 86400) + hour * 3600 - 3600   # local hour -> utc
+    ts = ts - (ts % 86400) + hour * 3600 + minute * 60 - 3600   # local time -> utc
     c = fs.civil_from_unix(ts + 3600)
     return {"id": fid, "ts": ts,
             "date": "%04d-%02d-%02dT%02d:%02d:00+01:00" % (c[0], c[1], c[2], c[3], c[4]),
             "status": status, "elapsed": elapsed, "league": league,
             "home": home, "home_id": TEAMS[home],
             "away": away, "away_id": TEAMS[away],
-            "gh": gh, "ga": ga, "fav": FAV, "finished_at": None}
+            "gh": gh, "ga": ga, "fav": fav or FAV, "finished_at": None}
 
 
 UPCOMING = [
@@ -202,7 +237,12 @@ def scene(name, setup):
     fs.schedule.clear()
     fs.live_fixtures.clear()
     fs.state["results"] = {}
-    fs.status_message = ""
+    fs.failures.clear()
+    fs.badges.pending = []
+    fs.FAVOURITE_TEAMS = [FAV]
+    fs.USE_24_HOUR = True
+    fs.next_schedule_fetch = 0
+    fs.detail_seen = True          # the tap hint has its own scene
     setup()
     fs.draw_screen()
     return name, list(ops)
@@ -217,13 +257,21 @@ def live():
     m = fx(1, 0, 12, "Man City", "Liverpool", "Premier League",
            status="IN_PLAY", gh=2, ga=1, elapsed=67)
     m["ts"] = NOW - 4200
+    m["gh_ht"], m["ga_ht"] = 1, 1
     fs.live_fixtures[1] = m
+
+
+def live_stale():
+    """Live polls failing: the last score is marked with its age."""
+    live()
+    fs.live_fixtures[1]["seen"] = NOW - 12 * 60
 
 
 def finished():
     fs.schedule[FAV] = list(UPCOMING)
     m = fx(1, 0, 12, "Tottenham", "Man City", "Premier League",
            status="FINISHED", gh=1, ga=3, elapsed=90)
+    m["gh_ht"], m["ga_ht"] = 0, 2
     m["ts"] = NOW - 9000
     m["finished_at"] = NOW - 1800
     fs.state["results"] = {"1": m}
@@ -249,6 +297,84 @@ def badges_loading():
             row["home_id"] = 900000 + i
         rows.append(row)
     fs.schedule[FAV] = rows
+    fs.badges.pending = [(900000 + i, "") for i in range(5)]
+
+
+def upcoming_tonight():
+    """Kick off later today: the ticket leads with the time."""
+    tonight = fx(7, 0, 20, "Arsenal", "Man City", "Premier League")
+    fs.schedule[FAV] = [tonight] + list(UPCOMING[:4])
+
+
+def no_fixtures():
+    """Nothing scheduled: names the club and when it looks again."""
+    fs.FAVOURITE_TEAMS = ["Manchester City"]
+    fs.schedule[FAV] = []
+    fs.next_schedule_fetch = NOW + 6 * 3600
+
+
+def first_boot_hint():
+    """No match opened since boot: the header says matches can be tapped."""
+    fs.schedule[FAV] = list(UPCOMING)
+    fs.detail_seen = False
+
+
+DORTMUND, ARSENAL = TEAMS["Dortmund"], TEAMS["Arsenal"]
+
+
+def two_clubs():
+    """Following City and Dortmund: every row says whose match it is."""
+    fs.FAVOURITE_TEAMS = [FAV, DORTMUND]
+    fs.schedule[FAV] = [UPCOMING[0], UPCOMING[2], UPCOMING[4]]
+    fs.schedule[DORTMUND] = [
+        fx(20, 7, 18, "Dortmund", "Bayern", "Bundesliga", fav=DORTMUND),
+        fx(21, 9, 20, "Dortmund", "Man City", "UEFA Champions League", fav=DORTMUND),
+        fx(22, 14, 15, "Juventus", "Dortmund", "UEFA Champions League", fav=DORTMUND)]
+
+
+def yellow_live():
+    """A yellow crest: the dark-ink path, on a live score."""
+    fs.FAVOURITE_TEAMS = [DORTMUND]
+    fs.schedule[DORTMUND] = [
+        fx(30, 6, 15, "Bayern", "Dortmund", "Bundesliga", fav=DORTMUND),
+        fx(31, 9, 20, "Dortmund", "Man City", "UEFA Champions League", fav=DORTMUND),
+        fx(32, 13, 15, "Dortmund", "Gladbach", "Bundesliga", fav=DORTMUND)]
+    m = fx(1, 0, 12, "Dortmund", "Real Madrid", "UEFA Champions League",
+           status="IN_PLAY", gh=3, ga=2, elapsed=88, fav=DORTMUND)
+    m["ts"] = NOW - 5600
+    m["gh_ht"], m["ga_ht"] = 1, 2
+    fs.live_fixtures[1] = m
+
+
+def red_twelve_hour():
+    """A red crest on a 12-hour clock: "7:45 PM" has to fit the countdown."""
+    fs.FAVOURITE_TEAMS = [ARSENAL]
+    fs.USE_24_HOUR = False
+    fs.schedule[ARSENAL] = [
+        fx(40, 0, 19, "Tottenham", "Arsenal", "Premier League", fav=ARSENAL, minute=45),
+        fx(41, 4, 22, "Arsenal", "Inter", "UEFA Champions League", fav=ARSENAL),
+        fx(42, 8, 12, "Arsenal", "Chelsea", "Premier League", fav=ARSENAL, minute=30),
+        fx(43, 12, 17, "Liverpool", "Arsenal", "Premier League", fav=ARSENAL, minute=30),
+        fx(44, 16, 20, "Arsenal", "Juventus", "UEFA Champions League", fav=ARSENAL)]
+
+
+def big_score():
+    """Two-digit score, a long name to trim and a black crest that needs its ring."""
+    fs.schedule[FAV] = list(UPCOMING)
+    m = fx(1, 0, 12, "Man City", "Gladbach", "UEFA Champions League",
+           status="FINISHED", gh=10, ga=1)
+    m["away"] = "Borussia Monchengladbach"
+    m["gh_ht"], m["ga_ht"] = 6, 0
+    m["ts"] = NOW - 9000
+    m["finished_at"] = NOW - 1800
+    fs.state["results"] = {"1": m}
+
+
+def fetch_error():
+    """A failed refresh: the cached fixtures stay, the header says why."""
+    fs.schedule[FAV] = list(UPCOMING)
+    fs.failures[FAV] = fs.OFFLINE
+    fs.fresh_at = NOW - 95 * 60
 
 
 content_heights = {}
@@ -260,7 +386,7 @@ def detail_scene(name, setup):
     fs.schedule.clear()
     fs.live_fixtures.clear()
     fs.state["results"] = {}
-    fs.status_message = ""
+    fs.failures.clear()
     fs.detail_scroll = 0
     fs.detail_h2h.clear()
     fs.view = "detail"
@@ -323,15 +449,42 @@ def detail_live():
     return f
 
 
+def detail_h2h_failed():
+    """Head to head lookup failed: says so rather than "no meetings"."""
+    f = detail_upcoming()
+    fs.detail_h2h[600] = fs.H2H_FAILED
+    return f
+
+
+def detail_live_offline():
+    """Live polls failing: back bar warns, the old score is quietened."""
+    f = detail_live()
+    f["seen"] = NOW - 12 * 60
+    fs.failures["live"] = fs.OFFLINE
+    fs.fresh_at = NOW - 12 * 60
+    return f
+
+
 scenes = [scene("Upcoming only", upcoming_only),
+          scene("Upcoming tonight", upcoming_tonight),
           scene("Live match", live),
           scene("Half time", half_time),
+          scene("Live, score 12 min old", live_stale),
           scene("Finished (held 24h)", finished),
           scene("Badges still loading", badges_loading),
+          scene("No fixtures", no_fixtures),
+          scene("Fetch error", fetch_error),
+          scene("First boot, tap hint", first_boot_hint),
+          scene("Two clubs followed", two_clubs),
+          scene("Yellow club, live", yellow_live),
+          scene("Red club, 12-hour clock", red_twelve_hour),
+          scene("Two-digit score, long name", big_score),
           detail_scene("Detail: upcoming fixture", detail_upcoming),
           detail_scene("Detail: finished match", detail_played),
           detail_scene("Detail: goalless", detail_goalless),
-          detail_scene("Detail: live match", detail_live)]
+          detail_scene("Detail: live match", detail_live),
+          detail_scene("Detail: head to head failed", detail_h2h_failed),
+          detail_scene("Detail: live, offline 12 min", detail_live_offline)]
 
 
 # --- SVG ---------------------------------------------------------------------
@@ -341,17 +494,32 @@ def rgb(pen): return "rgb(%d,%d,%d)" % pen
 _badge_uris = {}
 
 
-def badge_data_uri(team_id):
+def badge_data_uri(team_id, size):
     """Run the real decoder/encoder, so the preview shows what the device draws."""
-    if team_id not in _badge_uris:
+    if (team_id, size) not in _badge_uris:
         import base64
         real = real_badges
         data = open("%s/%d.png" % (BADGE_DIR, team_id), "rb").read()
-        w, h, px, _pal = real.decode_scaled(data, 36, fs.PANEL_RGB)
+        w, h, px, _pal = real.decode_scaled(data, size, fs.PANEL_RGB)
         blob = real.encode_png(w, h, px)
-        _badge_uris[team_id] = ("data:image/png;base64,"
-                                + base64.b64encode(blob).decode())
-    return _badge_uris[team_id]
+        _badge_uris[(team_id, size)] = ("data:image/png;base64,"
+                                        + base64.b64encode(blob).decode())
+    return _badge_uris[(team_id, size)]
+
+
+def glyph_path(t, x, y, size, font):
+    """The string as the board's own glyph outlines, so the preview shows real type."""
+    glyphs = FONTS[font]
+    scale = size / 128.0
+    d = []
+    pen_x = x
+    for ch in t:
+        adv, contours = glyphs[ch]
+        for contour in contours:
+            d.append("M" + "L".join("%.1f %.1f" % (pen_x + px * scale, y + py * scale)
+                                    for px, py in contour) + "Z")
+        pen_x += adv * scale
+    return "".join(d)
 
 
 def to_svg(op_list):
@@ -375,13 +543,13 @@ def to_svg(op_list):
                 out.append('<circle cx="%g" cy="%g" r="%g" fill="%s"/>' % (x, y, r, rgb(pen)))
         elif op[0] == "badge":
             _, tag, x, y = op
-            team_id = int(tag.strip().split(":")[1])
-            out.append('<image x="%g" y="%g" href="%s"/>' % (x, y, badge_data_uri(team_id)))
+            _id, team_id, size = tag.strip().split(":")
+            out.append('<image x="%g" y="%g" href="%s"/>'
+                       % (x, y, badge_data_uri(int(team_id), int(size))))
         else:
-            _, t, x, y, size, pen = op
-            t = t.replace("&", "&amp;").replace("<", "&lt;")
-            out.append('<text x="%g" y="%g" font-size="%g" font-weight="500" fill="%s">%s</text>'
-                       % (x, y, size, rgb(pen), t))
+            _, t, x, y, size, pen, font = op
+            out.append('<path d="%s" fill="%s" fill-rule="nonzero"/>'
+                       % (glyph_path(t, x, y, size, font), rgb(pen)))
     out.append("</svg>")
     return "".join(out)
 
@@ -402,3 +570,15 @@ html = """<!doctype html><meta charset="utf-8"><title>Presto football layout</ti
 
 open("layout.html", "w").write(html)
 print("wrote layout.html with", len(scenes), "scenes")
+
+# The README's screenshots, one file per scene.
+DOCS = {"Upcoming tonight": "upcoming", "Live match": "live",
+        "Finished (held 24h)": "finished", "Badges still loading": "loading",
+        "Detail: upcoming fixture": "detail-upcoming",
+        "Detail: finished match": "detail-played",
+        "Detail: live match": "detail-live", "Detail: goalless": "detail-goalless"}
+by_name = dict(scenes)
+for name, stem in DOCS.items():
+    with open(os.path.join(REPO, "docs", stem + ".svg"), "w") as f:
+        f.write(to_svg(by_name[name]))
+print("wrote", len(DOCS), "SVGs to docs/")
